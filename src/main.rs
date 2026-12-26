@@ -17,6 +17,8 @@ use ui::YtmApp;
 
 fn main() -> eframe::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
         .enable_all()
         .thread_name("ytm-async-worker")
         .build()

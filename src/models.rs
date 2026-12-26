@@ -77,6 +77,30 @@ pub struct DiscoverFeed {
 }
 
 #[derive(Debug, Clone)]
+pub enum SuggestedItem {
+    Track(Track),
+    Album(AlbumSummary),
+    Artist { name: String, cover_url: String },
+    Playlist(PlaylistSummary),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchSuggestions {
+    pub terms: Vec<String>,
+    pub items: Vec<SuggestedItem>,
+}
+
+impl SearchSuggestions {
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.items.is_empty()
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.terms.len() + self.items.len()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AudioStreamInfo {
     pub url: String,
     pub content_length: Option<u64>,

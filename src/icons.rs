@@ -100,7 +100,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::SkipNext | Icon::SkipPrevious => 1.18,
         _ => 1.10,
     };
-    let font_size = (rect.width().min(rect.height()) * scale).max(12.0);
+    let font_size = (((rect.width().min(rect.height()) * scale).max(12.0)) / 2.0).round() * 2.0;
     let font_id = FontId::new(font_size, family);
 
     let mut buf = [0u8; 4];

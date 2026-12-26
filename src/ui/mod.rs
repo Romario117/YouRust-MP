@@ -14,7 +14,7 @@ use crate::lyrics::fetch_lyrics;
 use crate::models::{
     AccountLibrary, AlbumDetail, AlbumSummary, AppPersistence, DEFAULT_DISCORD_CLIENT_ID,
     DiscoverFeed, LyricsData, PlaylistDetail, PlaylistSummary, RepeatMode, SearchFilter,
-    TimelineStyle, Track, format_time,
+    SearchSuggestions, SuggestedItem, TimelineStyle, Track, format_time,
 };
 use crate::offline::{
     OfflineEntry, OfflineStatus, OfflineStore, download_track_offline, format_bytes,
@@ -63,6 +63,10 @@ enum AppEvent {
         query: String,
         filter: SearchFilter,
         result: Result<(Vec<Track>, Vec<AlbumSummary>), String>,
+    },
+    SuggestionsLoaded {
+        seq: u64,
+        result: Result<SearchSuggestions, String>,
     },
     AlbumLoaded(Result<AlbumDetail, String>),
     PlaylistProgress(PlaylistDetail),
@@ -126,10 +130,22 @@ pub struct YtmApp {
     active_query: String,
     search_filter: SearchFilter,
     search_seq: u64,
+    search_task: Option<tokio::task::JoinHandle<()>>,
     search_loading: bool,
     search_error: Option<String>,
     search_tracks: Vec<Track>,
     search_albums: Vec<AlbumSummary>,
+
+    // Live search suggestions dropdown (YouTube Music autocomplete + track/album previews)
+    search_bar_rect: Rect,
+    suggestions_open: bool,
+    suggestions_loading: bool,
+    suggestions_seq: u64,
+    suggestions_task: Option<tokio::task::JoinHandle<()>>,
+    suggestions_query_sent: String,
+    suggestions_pending_since: Option<Instant>,
+    suggestions_data: SearchSuggestions,
+    suggestions_selected_idx: Option<usize>,
 
     discover: Option<DiscoverFeed>,
     discover_loading: bool,
@@ -170,10 +186,13 @@ pub struct YtmApp {
     lyrics_loading_id: Option<String>,
     lyrics_state: LyricsViewState,
 
-    // Artwork texture cache
+    // Artwork texture cache (bounded LRU for low RAM)
     covers: HashMap<String, TextureHandle>,
+    cover_last_used: HashMap<String, u64>,
+    cover_use_tick: u64,
     pending_covers: HashSet<String>,
     cover_seeds: HashMap<String, [f32; 3]>,
+    image_decode_sem: Arc<tokio::sync::Semaphore>,
 
     // Offline storage & background download queue
     offline: OfflineStore,
@@ -187,6 +206,9 @@ pub struct YtmApp {
 
 impl YtmApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: TokioHandle) -> Self {
+        // Cap epaint's initial GlyphAtlas width to 2048 px before any font texture is created.
+        cc.egui_ctx
+            .input_mut(|i| i.max_texture_side = i.max_texture_side.min(2048));
         configure_fonts(&cc.egui_ctx);
 
         let persistence = AppPersistence::load();
@@ -230,10 +252,20 @@ impl YtmApp {
             active_query: String::new(),
             search_filter: SearchFilter::Songs,
             search_seq: 0,
+            search_task: None,
             search_loading: false,
             search_error: None,
             search_tracks: Vec::new(),
             search_albums: Vec::new(),
+            search_bar_rect: Rect::NOTHING,
+            suggestions_open: false,
+            suggestions_loading: false,
+            suggestions_seq: 0,
+            suggestions_task: None,
+            suggestions_query_sent: String::new(),
+            suggestions_pending_since: None,
+            suggestions_data: SearchSuggestions::default(),
+            suggestions_selected_idx: None,
             discover: None,
             discover_loading: false,
             album_detail: None,
@@ -263,8 +295,11 @@ impl YtmApp {
             lyrics_loading_id: None,
             lyrics_state: LyricsViewState::new(),
             covers: HashMap::new(),
+            cover_last_used: HashMap::new(),
+            cover_use_tick: 0,
             pending_covers: HashSet::new(),
             cover_seeds: HashMap::new(),
+            image_decode_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             offline,
             download_queue: VecDeque::new(),
             active_downloads: HashMap::new(),
@@ -457,10 +492,55 @@ impl YtmApp {
         });
     }
 
+    fn dismiss_suggestions(&mut self) {
+        if let Some(handle) = self.suggestions_task.take() {
+            handle.abort();
+        }
+        self.suggestions_open = false;
+        self.suggestions_loading = false;
+        self.suggestions_pending_since = None;
+        self.suggestions_selected_idx = None;
+        self.suggestions_data = SearchSuggestions::default();
+        self.suggestions_query_sent.clear();
+    }
+
+    fn fetch_search_suggestions(&mut self, query: String, ctx: egui::Context) {
+        let trimmed = query.trim().to_string();
+        if trimmed.chars().count() < 2 {
+            self.dismiss_suggestions();
+            return;
+        }
+        if trimmed == self.suggestions_query_sent && !self.suggestions_data.is_empty() {
+            return;
+        }
+        if let Some(handle) = self.suggestions_task.take() {
+            handle.abort();
+        }
+        self.suggestions_seq += 1;
+        let seq = self.suggestions_seq;
+        self.suggestions_loading = true;
+        self.suggestions_query_sent = trimmed.clone();
+
+        let ytm = self.ytm.clone();
+        let tx = self.event_tx.clone();
+        self.suggestions_task = Some(self.rt.spawn(async move {
+            let result = ytm
+                .search_suggestions(trimmed)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::SuggestionsLoaded { seq, result });
+            ctx.request_repaint();
+        }));
+    }
+
     fn run_search(&mut self, query: String, filter: SearchFilter, ctx: egui::Context) {
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
             return;
+        }
+        self.dismiss_suggestions();
+        if let Some(handle) = self.search_task.take() {
+            handle.abort();
         }
         self.search_input = trimmed.clone();
         self.active_query = trimmed.clone();
@@ -475,7 +555,7 @@ impl YtmApp {
 
         let ytm = self.ytm.clone();
         let tx = self.event_tx.clone();
-        self.rt.spawn(async move {
+        self.search_task = Some(self.rt.spawn(async move {
             let result = ytm.search(trimmed.clone(), filter).await.map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::SearchLoaded {
                 seq,
@@ -484,7 +564,7 @@ impl YtmApp {
                 result,
             });
             ctx.request_repaint();
-        });
+        }));
     }
 
     fn open_album(&mut self, album_id: String, ctx: egui::Context) {
@@ -746,12 +826,79 @@ impl YtmApp {
         });
     }
 
+    fn touch_cover(&mut self, url: &str) {
+        self.cover_use_tick = self.cover_use_tick.wrapping_add(1);
+        self.cover_last_used.insert(url.to_string(), self.cover_use_tick);
+    }
+
+    fn evict_covers_lru(&mut self) {
+        const MAX_CACHED_COVERS: usize = 40;
+        if self.covers.len() <= MAX_CACHED_COVERS {
+            return;
+        }
+        let keep_hd = self
+            .current_track
+            .as_ref()
+            .map(|t| t.cover_url_hd.as_str())
+            .unwrap_or("");
+        let keep_th = self
+            .current_track
+            .as_ref()
+            .map(|t| t.cover_url_thumb.as_str())
+            .unwrap_or("");
+
+        let mut victims: Vec<(String, u64)> = self
+            .covers
+            .keys()
+            .filter(|k| k.as_str() != keep_hd && k.as_str() != keep_th)
+            .map(|k| (k.clone(), self.cover_last_used.get(k).copied().unwrap_or(0)))
+            .collect();
+        victims.sort_unstable_by_key(|(_, ts)| *ts);
+
+        let to_remove = self.covers.len().saturating_sub(MAX_CACHED_COVERS);
+        for (url, _) in victims.into_iter().take(to_remove) {
+            self.covers.remove(&url);
+            self.cover_last_used.remove(&url);
+        }
+    }
+
+    fn insert_lyrics_bounded(&mut self, track_id: String, data: LyricsData) {
+        const MAX_CACHED_LYRICS: usize = 16;
+        if self.lyrics_cache.len() >= MAX_CACHED_LYRICS && !self.lyrics_cache.contains_key(&track_id)
+        {
+            let keep_id = self.current_track.as_ref().map(|t| t.id.as_str());
+            if let Some(evict_key) = self
+                .lyrics_cache
+                .keys()
+                .find(|k| Some(k.as_str()) != keep_id)
+                .cloned()
+            {
+                self.lyrics_cache.remove(&evict_key);
+            }
+        }
+        self.lyrics_cache.insert(track_id, data);
+    }
+
+    fn target_cover_max_dim(url: &str, compute_seed: bool) -> u32 {
+        if compute_seed {
+            480
+        } else if url.contains("=w512")
+            || url.contains("=w600")
+            || url.contains("=s512")
+            || url.contains("=s600")
+        {
+            200
+        } else {
+            96
+        }
+    }
+
     fn request_lyrics(&mut self, track: Track, ctx: egui::Context) {
         let tid = track.id.clone();
         // Offline-first lyrics lookup (works in airplane mode)
         if let Some(local_lyrics) = self.offline.read_lyrics(&tid) {
             self.lyrics_loading_id = None;
-            self.lyrics_cache.insert(tid, local_lyrics);
+            self.insert_lyrics_bounded(tid, local_lyrics);
             return;
         }
         self.lyrics_loading_id = Some(tid.clone());
@@ -768,19 +915,34 @@ impl YtmApp {
     }
 
     fn request_image(&mut self, url: &str, compute_seed: bool, ctx: &egui::Context) {
-        if url.is_empty() || self.covers.contains_key(url) || self.pending_covers.contains(url) {
+        if url.is_empty() {
             return;
         }
+        if self.covers.contains_key(url) {
+            self.touch_cover(url);
+            return;
+        }
+        if self.pending_covers.contains(url) {
+            return;
+        }
+        let max_dim = Self::target_cover_max_dim(url, compute_seed);
         // Offline-first cover lookup: load directly from disk if this track is saved offline
         if let Some(local_cover_path) = self.offline.cover_path_for_url(url) {
             self.pending_covers.insert(url.to_string());
             let url_owned = url.to_string();
             let tx = self.event_tx.clone();
             let ctx_clone = ctx.clone();
+            let decode_sem = Arc::clone(&self.image_decode_sem);
             self.rt.spawn(async move {
+                let _permit = decode_sem.acquire_owned().await.ok();
                 let decoded = tokio::task::spawn_blocking(move || {
                     let bytes = std::fs::read(&local_cover_path).ok()?;
                     let img = image::load_from_memory(&bytes).ok()?;
+                    let img = if img.width().max(img.height()) > max_dim {
+                        img.thumbnail(max_dim, max_dim)
+                    } else {
+                        img
+                    };
                     let rgba_img = img.to_rgba8();
                     let w = rgba_img.width() as usize;
                     let h = rgba_img.height() as usize;
@@ -811,24 +973,9 @@ impl YtmApp {
             });
             return;
         }
-        // Throttle non-critical thumbnail fetches so fast scrolling over 1,000+ songs stays smooth
-        if !compute_seed && self.pending_covers.len() >= 18 {
+        // Throttle non-critical thumbnail fetches so fast scrolling/searching stays low-RAM
+        if !compute_seed && self.pending_covers.len() >= 6 {
             return;
-        }
-        // Keep texture cache bounded for low desktop RAM usage
-        if self.covers.len() > 300 {
-            let keep_hd = self
-                .current_track
-                .as_ref()
-                .map(|t| t.cover_url_hd.clone())
-                .unwrap_or_default();
-            let keep_th = self
-                .current_track
-                .as_ref()
-                .map(|t| t.cover_url_thumb.clone())
-                .unwrap_or_default();
-            self.covers
-                .retain(|k, _| k == &keep_hd || k == &keep_th);
         }
 
         self.pending_covers.insert(url.to_string());
@@ -836,12 +983,19 @@ impl YtmApp {
         let ytm = self.ytm.clone();
         let tx = self.event_tx.clone();
         let ctx_clone = ctx.clone();
+        let decode_sem = Arc::clone(&self.image_decode_sem);
 
         self.rt.spawn(async move {
             match ytm.fetch_image_bytes(&url_owned).await {
                 Ok(bytes) => {
+                    let _permit = decode_sem.acquire_owned().await.ok();
                     let decoded = tokio::task::spawn_blocking(move || {
                         let img = image::load_from_memory(&bytes).ok()?;
+                        let img = if img.width().max(img.height()) > max_dim {
+                            img.thumbnail(max_dim, max_dim)
+                        } else {
+                            img
+                        };
                         let rgba_img = img.to_rgba8();
                         let w = rgba_img.width() as usize;
                         let h = rgba_img.height() as usize;
@@ -878,19 +1032,19 @@ impl YtmApp {
     }
 
     fn prefetch_track_covers(&mut self, tracks: &[Track], ctx: &egui::Context) {
-        for t in tracks.iter().take(24) {
+        for t in tracks.iter().take(12) {
             self.request_image(&t.cover_url_thumb, false, ctx);
         }
     }
 
     fn prefetch_album_covers(&mut self, albums: &[AlbumSummary], ctx: &egui::Context) {
-        for a in albums.iter().take(16) {
+        for a in albums.iter().take(10) {
             self.request_image(&a.cover_url, false, ctx);
         }
     }
 
     fn prefetch_playlist_covers(&mut self, playlists: &[PlaylistSummary], ctx: &egui::Context) {
-        for p in playlists.iter().take(20) {
+        for p in playlists.iter().take(12) {
             self.request_image(&p.cover_url, false, ctx);
         }
     }
@@ -997,6 +1151,35 @@ impl YtmApp {
                         Err(err) => {
                             self.search_error = Some(err);
                         }
+                    }
+                }
+                AppEvent::SuggestionsLoaded { seq, result } => {
+                    if seq != self.suggestions_seq {
+                        continue;
+                    }
+                    self.suggestions_loading = false;
+                    if !self.suggestions_open || self.search_input.trim().chars().count() < 2 {
+                        continue;
+                    }
+                    if let Ok(data) = result {
+                        for item in &data.items {
+                            match item {
+                                SuggestedItem::Track(t) => {
+                                    self.request_image(&t.cover_url_thumb, false, ctx);
+                                }
+                                SuggestedItem::Album(a) => {
+                                    self.request_image(&a.cover_url, false, ctx);
+                                }
+                                SuggestedItem::Artist { cover_url, .. } => {
+                                    self.request_image(cover_url, false, ctx);
+                                }
+                                SuggestedItem::Playlist(p) => {
+                                    self.request_image(&p.cover_url, false, ctx);
+                                }
+                            }
+                        }
+                        self.suggestions_data = data;
+                        self.suggestions_selected_idx = None;
                     }
                 }
                 AppEvent::AlbumLoaded(res) => {
@@ -1151,7 +1334,7 @@ impl YtmApp {
                     if self.lyrics_loading_id.as_deref() == Some(track_id.as_str()) {
                         self.lyrics_loading_id = None;
                     }
-                    self.lyrics_cache.insert(track_id, data);
+                    self.insert_lyrics_bounded(track_id, data);
                 }
                 AppEvent::OfflineProgress { track_id, progress } => {
                     if let Some(entry) = self.active_downloads.get_mut(&track_id) {
@@ -1195,8 +1378,27 @@ impl YtmApp {
                         TextureOptions::LINEAR,
                     );
                     self.covers.insert(url.clone(), tex);
+                    self.touch_cover(&url);
+                    self.evict_covers_lru();
 
                     if let Some(seed) = seed_rgb {
+                        const MAX_CACHED_SEEDS: usize = 120;
+                        if self.cover_seeds.len() >= MAX_CACHED_SEEDS
+                            && !self.cover_seeds.contains_key(&url)
+                        {
+                            let keep_hd = self
+                                .current_track
+                                .as_ref()
+                                .map(|t| t.cover_url_hd.as_str());
+                            if let Some(evict_k) = self
+                                .cover_seeds
+                                .keys()
+                                .find(|k| Some(k.as_str()) != keep_hd)
+                                .cloned()
+                            {
+                                self.cover_seeds.remove(&evict_k);
+                            }
+                        }
                         self.cover_seeds.insert(url.clone(), seed);
                         if self
                             .current_track
@@ -1362,10 +1564,17 @@ impl YtmApp {
                     self.nav_tab = tab;
                     if tab == NavTab::Library {
                         let ctx = ui.ctx().clone();
-                        let favs = self.persistence.favorites.clone();
-                        let rec = self.persistence.recent.clone();
-                        self.prefetch_track_covers(&favs, &ctx);
-                        self.prefetch_track_covers(&rec, &ctx);
+                        let urls: Vec<String> = self
+                            .persistence
+                            .favorites
+                            .iter()
+                            .take(12)
+                            .chain(self.persistence.recent.iter().take(12))
+                            .map(|t| t.cover_url_thumb.clone())
+                            .collect();
+                        for url in urls {
+                            self.request_image(&url, false, &ctx);
+                        }
                     }
                 }
                 ui.add_space(6.0);
@@ -1428,15 +1637,37 @@ impl YtmApp {
 
     fn render_top_search_bar(&mut self, ui: &mut Ui) {
         let palette = self.current_palette;
+        let ctx = ui.ctx().clone();
         let search_id = ui.make_persistent_id("ytm_global_search");
 
-        ui.horizontal(|ui| {
-            let bar_w = (ui.available_width() - 16.0).clamp(240.0, 580.0);
+        // Trigger debounced live search suggestions 280ms after the last keystroke
+        if let Some(since) = self.suggestions_pending_since {
+            if since.elapsed() >= Duration::from_millis(280) {
+                self.suggestions_pending_since = None;
+                let q = self.search_input.clone();
+                self.fetch_search_suggestions(q, ctx.clone());
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
 
-            Frame::new()
+        ui.horizontal(|ui| {
+            let bar_w = (ui.available_width() - 16.0).clamp(260.0, 580.0);
+
+            let frame_resp = Frame::new()
                 .fill(palette.surface_container_high)
                 .corner_radius(CornerRadius::same(24))
-                .stroke(Stroke::new(1.0, with_alpha(palette.outline_variant, 140)))
+                .stroke(Stroke::new(
+                    1.0,
+                    with_alpha(
+                        if self.suggestions_open {
+                            palette.primary
+                        } else {
+                            palette.outline_variant
+                        },
+                        160,
+                    ),
+                ))
                 .inner_margin(Margin::symmetric(14, 6))
                 .show(ui, |ui| {
                     ui.set_width(bar_w - 28.0);
@@ -1464,24 +1695,74 @@ impl YtmApp {
                             self.focus_search_requested = false;
                         }
 
-                        if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) {
-                            let q = self.search_input.clone();
-                            let f = self.search_filter;
-                            self.run_search(q, f, ui.ctx().clone());
+                        if resp.gained_focus() && self.search_input.trim().chars().count() >= 2 {
+                            self.suggestions_open = true;
+                            if self.search_input.trim() != self.suggestions_query_sent {
+                                self.suggestions_pending_since = Some(Instant::now());
+                            }
+                        }
+
+                        if resp.changed() {
+                            let trimmed = self.search_input.trim();
+                            self.suggestions_selected_idx = None;
+                            if trimmed.chars().count() < 2 {
+                                self.dismiss_suggestions();
+                            } else {
+                                self.suggestions_open = true;
+                                self.suggestions_pending_since = Some(Instant::now());
+                            }
+                        }
+
+                        // Keyboard navigation inside live suggestions dropdown
+                        if resp.has_focus() && self.suggestions_open {
+                            let total = self.suggestions_data.total_rows();
+                            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                                self.dismiss_suggestions();
+                            } else if total > 0 && ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                self.suggestions_selected_idx =
+                                    Some(match self.suggestions_selected_idx {
+                                        None => 0,
+                                        Some(i) => (i + 1) % total,
+                                    });
+                            } else if total > 0 && ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                self.suggestions_selected_idx =
+                                    Some(match self.suggestions_selected_idx {
+                                        None | Some(0) => total - 1,
+                                        Some(i) => i - 1,
+                                    });
+                            }
+                        }
+
+                        if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                            if let Some(sel) = self.suggestions_selected_idx {
+                                self.activate_suggestion_index(sel, &ctx);
+                            } else {
+                                let q = self.search_input.clone();
+                                let f = self.search_filter;
+                                self.run_search(q, f, ctx.clone());
+                            }
                         }
 
                         if !self.search_input.is_empty()
                             && m3_icon_button(ui, &palette, Icon::Close, 26.0, false, false, "Limpiar texto")
                                 .clicked()
                         {
+                            if let Some(h) = self.search_task.take() {
+                                h.abort();
+                            }
                             self.search_input.clear();
                             self.active_query.clear();
                             self.search_tracks.clear();
+                            self.search_tracks.shrink_to_fit();
                             self.search_albums.clear();
+                            self.search_albums.shrink_to_fit();
                             self.search_error = None;
+                            self.dismiss_suggestions();
                         }
                     });
                 });
+
+            self.search_bar_rect = frame_resp.response.rect;
 
             // Active Toast Pill on the right side of the header
             if let Some((msg, since)) = &self.toast {
@@ -1505,6 +1786,334 @@ impl YtmApp {
                 }
             }
         });
+    }
+
+    fn activate_suggestion_index(&mut self, index: usize, ctx: &egui::Context) {
+        let terms_len = self.suggestions_data.terms.len();
+        if index < terms_len {
+            let term = self.suggestions_data.terms[index].clone();
+            self.search_input = term.clone();
+            self.run_search(term, self.search_filter, ctx.clone());
+            return;
+        }
+        let item_idx = index - terms_len;
+        let Some(item) = self.suggestions_data.items.get(item_idx).cloned() else {
+            return;
+        };
+        self.dismiss_suggestions();
+        match item {
+            SuggestedItem::Track(track) => {
+                self.play_track_list(vec![track], 0, false, true, ctx);
+            }
+            SuggestedItem::Album(album) => {
+                self.open_album(album.id, ctx.clone());
+            }
+            SuggestedItem::Artist { name, .. } => {
+                self.search_input = name.clone();
+                self.run_search(name, SearchFilter::Songs, ctx.clone());
+            }
+            SuggestedItem::Playlist(pl) => {
+                self.open_playlist(pl.id, ctx.clone());
+            }
+        }
+    }
+
+    /// Floating Material Design 3 live search suggestions & instant song/album preview dropdown.
+    fn render_search_suggestions_popup(&mut self, ctx: &egui::Context) {
+        if !self.suggestions_open || self.search_input.trim().is_empty() || self.show_about_dialog {
+            return;
+        }
+        if self.suggestions_data.is_empty() && !self.suggestions_loading {
+            return;
+        }
+        if !self.search_bar_rect.is_finite() || self.search_bar_rect.width() < 100.0 {
+            return;
+        }
+
+        let palette = self.current_palette;
+        let screen = ctx.content_rect();
+        let popup_pos = pos2(self.search_bar_rect.left(), self.search_bar_rect.bottom() + 6.0);
+        let popup_w = self
+            .search_bar_rect
+            .width()
+            .max(420.0)
+            .min((screen.right() - popup_pos.x - 16.0).max(260.0));
+
+        let mut clicked_row: Option<usize> = None;
+        let mut queue_track: Option<Track> = None;
+
+        let terms_ref = &self.suggestions_data.terms;
+        let items_ref = &self.suggestions_data.items;
+        let typed_lower = self.search_input.trim().to_lowercase();
+        let selected_idx = self.suggestions_selected_idx;
+
+        let area_resp = egui::Area::new(egui::Id::new("ytm_search_suggestions_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(popup_pos)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(palette.surface_container_high)
+                    .corner_radius(CornerRadius::same(20))
+                    .stroke(Stroke::new(1.0, with_alpha(palette.outline_variant, 175)))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 26,
+                        spread: 1,
+                        color: egui::Color32::from_black_alpha(125),
+                    })
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(popup_w - 16.0);
+
+                        if self.suggestions_loading
+                            && terms_ref.is_empty()
+                            && items_ref.is_empty()
+                        {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.spinner();
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Buscando sugerencias…")
+                                        .font(regular_font(13.0))
+                                        .color(palette.on_surface_variant),
+                                );
+                            });
+                            return;
+                        }
+
+                        // 1. Autocomplete text terms (with bold matching prefix)
+                        for (idx, term) in terms_ref.iter().enumerate() {
+                            let is_sel = selected_idx == Some(idx);
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 36.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if is_sel || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(12),
+                                    if is_sel {
+                                        with_alpha(palette.primary_container, 130)
+                                    } else {
+                                        with_alpha(palette.on_surface, 14)
+                                    },
+                                );
+                            }
+
+                            let ir = Rect::from_center_size(
+                                pos2(rect.left() + 20.0, rect.center().y),
+                                Vec2::splat(16.0),
+                            );
+                            paint_icon(ui.painter(), ir, Icon::Search, palette.on_surface_variant);
+
+                            let job = build_highlighted_suggestion_job(term, &typed_lower, &palette);
+                            let galley = ui.painter().layout_job(job);
+                            let text_y = rect.center().y - galley.size().y * 0.5;
+                            let clip = Rect::from_min_max(
+                                pos2(rect.left() + 40.0, rect.top()),
+                                pos2(rect.right() - 12.0, rect.bottom()),
+                            );
+                            ui.painter().with_clip_rect(clip).galley(
+                                pos2(rect.left() + 40.0, text_y),
+                                galley,
+                                palette.on_surface,
+                            );
+
+                            if resp.clicked() {
+                                clicked_row = Some(idx);
+                            }
+                        }
+
+                        // Subtle hairline divider between text suggestions and rich media items
+                        if !terms_ref.is_empty() && !items_ref.is_empty() {
+                            ui.add_space(4.0);
+                            let (div_r, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    pos2(div_r.left() + 8.0, div_r.center().y),
+                                    pos2(div_r.right() - 8.0, div_r.center().y),
+                                ],
+                                Stroke::new(1.0, with_alpha(palette.outline_variant, 130)),
+                            );
+                            ui.add_space(4.0);
+                        }
+
+                        // 2. Instant rich song / album / artist / playlist preview rows
+                        for (i_idx, item) in items_ref.iter().enumerate() {
+                            let global_idx = terms_ref.len() + i_idx;
+                            let is_sel = selected_idx == Some(global_idx);
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 54.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if is_sel || resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(12),
+                                    if is_sel {
+                                        with_alpha(palette.primary_container, 135)
+                                    } else {
+                                        with_alpha(palette.on_surface, 14)
+                                    },
+                                );
+                            }
+
+                            let (title, subtitle, cover_url, is_artist, track_opt) = match item {
+                                SuggestedItem::Track(t) => {
+                                    let sub = match &t.album {
+                                        Some(alb) if !alb.is_empty() && alb != &t.title => {
+                                            format!("Canción · {} · {}", t.artist, alb)
+                                        }
+                                        _ => format!("Canción · {}", t.artist),
+                                    };
+                                    (
+                                        t.title.clone(),
+                                        sub,
+                                        t.cover_url_thumb.clone(),
+                                        false,
+                                        Some(t),
+                                    )
+                                }
+                                SuggestedItem::Album(a) => {
+                                    let sub = match a.year {
+                                        Some(y) => format!("Álbum · {} · {y}", a.artist),
+                                        None => format!("Álbum · {}", a.artist),
+                                    };
+                                    (a.title.clone(), sub, a.cover_url.clone(), false, None)
+                                }
+                                SuggestedItem::Artist { name, cover_url } => (
+                                    name.clone(),
+                                    "Artista".to_string(),
+                                    cover_url.clone(),
+                                    true,
+                                    None,
+                                ),
+                                SuggestedItem::Playlist(p) => {
+                                    let sub = format!("Playlist · {}", p.author);
+                                    (p.title.clone(), sub, p.cover_url.clone(), false, None)
+                                }
+                            };
+
+                            let art_rect = Rect::from_center_size(
+                                pos2(rect.left() + 29.0, rect.center().y),
+                                Vec2::splat(42.0),
+                            );
+                            let cover = self.covers.get(&cover_url);
+                            paint_cover_art(
+                                ui,
+                                art_rect,
+                                cover,
+                                &palette,
+                                if is_artist { 21 } else { 8 },
+                                false,
+                            );
+
+                            let right_pad = if track_opt.is_some() { 44.0 } else { 14.0 };
+                            let text_left = art_rect.right() + 12.0;
+                            let text_max_w = (rect.right() - right_pad - text_left).max(60.0);
+
+                            let t_clipped = truncate_to_width(
+                                ui.painter(),
+                                &title,
+                                semibold_font(13.5),
+                                text_max_w,
+                            );
+                            let s_clipped = truncate_to_width(
+                                ui.painter(),
+                                &subtitle,
+                                regular_font(12.0),
+                                text_max_w,
+                            );
+
+                            ui.painter().text(
+                                pos2(text_left, rect.center().y - 9.0),
+                                Align2::LEFT_CENTER,
+                                t_clipped,
+                                semibold_font(13.5),
+                                palette.on_surface,
+                            );
+                            ui.painter().text(
+                                pos2(text_left, rect.center().y + 9.5),
+                                Align2::LEFT_CENTER,
+                                s_clipped,
+                                regular_font(12.0),
+                                palette.on_surface_variant,
+                            );
+
+                            let mut sub_clicked = false;
+                            if let Some(tr) = track_opt {
+                                let btn_rect = Rect::from_center_size(
+                                    pos2(rect.right() - 22.0, rect.center().y),
+                                    Vec2::splat(30.0),
+                                );
+                                ui.scope_builder(
+                                    UiBuilder::new()
+                                        .max_rect(btn_rect)
+                                        .layout(Layout::centered_and_justified(
+                                            egui::Direction::LeftToRight,
+                                        )),
+                                    |ui| {
+                                        if m3_icon_button(
+                                            ui,
+                                            &palette,
+                                            Icon::AddToQueue,
+                                            30.0,
+                                            false,
+                                            false,
+                                            "Añadir a la cola",
+                                        )
+                                        .clicked()
+                                        {
+                                            queue_track = Some(tr.clone());
+                                            sub_clicked = true;
+                                        }
+                                    },
+                                );
+                            }
+
+                            if resp.clicked() && !sub_clicked {
+                                clicked_row = Some(global_idx);
+                            }
+                        }
+                    });
+            });
+
+        let popup_rect = area_resp.response.rect;
+
+        if let Some(tr) = queue_track {
+            self.request_image(&tr.cover_url_thumb, false, ctx);
+            self.show_toast(format!("Añadida a la cola: {}", tr.title));
+            self.queue.push(tr);
+            return;
+        }
+
+        if let Some(idx) = clicked_row {
+            self.activate_suggestion_index(idx, ctx);
+            return;
+        }
+
+        // Dismiss popup cleanly when clicking outside both search bar and dropdown
+        let clicked_outside = ctx.input(|i| {
+            if !i.pointer.any_pressed() {
+                return false;
+            }
+            if let Some(pos) = i.pointer.interact_pos() {
+                !self.search_bar_rect.contains(pos) && !popup_rect.contains(pos)
+            } else {
+                false
+            }
+        });
+        if clicked_outside {
+            self.dismiss_suggestions();
+        }
     }
 
     fn render_bottom_player_bar(&mut self, ui: &mut Ui, audio: &AudioSnapshot) {
@@ -1858,6 +2467,17 @@ impl YtmApp {
 }
 
 impl eframe::App for YtmApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Cap epaint's GlyphAtlas width to 2048 px instead of the GPU's 16,384 px GL_MAX_TEXTURE_SIZE.
+        // At 16,384 px wide, crossing a single height doubling (256 -> 512 -> 1024 px) while typing
+        // in search allocates +64 to +128 MB across CPU atlas, upload delta, and OpenGL texture RAM!
+        raw_input.max_texture_side = Some(
+            raw_input
+                .max_texture_side
+                .map_or(2048, |s| s.min(2048)),
+        );
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1884,11 +2504,17 @@ impl eframe::App for YtmApp {
             self.play_next(true, &ctx);
         }
         self.sync_discord_presence(&audio, false);
+        let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let animated_timeline = self.persistence.timeline_style != TimelineStyle::Classic;
         let karaoke_visible = self.persistence.karaoke_lyrics_beta
             && (self.nav_tab == NavTab::NowPlaying
                 || (self.show_side_panel && self.side_panel_tab == SidePanelTab::Lyrics));
-        if audio.is_playing && (animated_timeline || karaoke_visible) {
+        if minimized {
+            // Low-power background wakeups while minimized (audio & Discord stay active)
+            if audio.is_playing || audio.is_loading {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        } else if audio.is_playing && (animated_timeline || karaoke_visible) {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if audio.is_playing || audio.is_loading {
             ctx.request_repaint_after(Duration::from_millis(55));
@@ -2216,11 +2842,17 @@ impl eframe::App for YtmApp {
                                 self.run_search(q, f, ctx.clone());
                             }
                             ExploreAction::ClearSearch => {
+                                if let Some(h) = self.search_task.take() {
+                                    h.abort();
+                                }
                                 self.search_input.clear();
                                 self.active_query.clear();
                                 self.search_tracks.clear();
+                                self.search_tracks.shrink_to_fit();
                                 self.search_albums.clear();
+                                self.search_albums.shrink_to_fit();
                                 self.search_error = None;
+                                self.dismiss_suggestions();
                             }
                             ExploreAction::PlayTrackFromList { tracks, index } => {
                                 self.play_track_list(tracks, index, false, true, &ctx);
@@ -2262,8 +2894,6 @@ impl eframe::App for YtmApp {
                         let offline_tracks = self.offline.tracks();
                         let offline_bytes = self.offline.total_size_bytes();
                         let dl_summary = self.active_downloads_summary();
-                        let favs_clone = self.persistence.favorites.clone();
-                        let recent_clone = self.persistence.recent.clone();
                         let favs_ref = &self.persistence;
                         let fav_check = |id: &str| favs_ref.is_favorite(id);
                         let offline_ref = &self.offline;
@@ -2293,11 +2923,11 @@ impl eframe::App for YtmApp {
                             self.playlist_error.as_deref(),
                             &mut self.library_filter,
                             &mut self.playlist_filter,
-                            &offline_tracks,
+                            offline_tracks,
                             offline_bytes,
                             dl_summary.as_deref(),
-                            &favs_clone,
-                            &recent_clone,
+                            &self.persistence.favorites,
+                            &self.persistence.recent,
                             cur_id,
                             audio.is_playing,
                             &fav_check,
@@ -2570,6 +3200,9 @@ impl eframe::App for YtmApp {
                 }
             });
 
+        // Floating live search suggestions & instant song/album previews
+        self.render_search_suggestions_popup(&ctx);
+
         // Modal About & Open-Source Licenses dialog
         if let Some(url) =
             render_about_licenses_dialog(&ctx, &palette, &mut self.show_about_dialog)
@@ -2583,11 +3216,56 @@ impl eframe::App for YtmApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.download_cancel.store(true, Ordering::SeqCst);
         self.bridge.stop();
         self.audio.stop();
         self.discord.shutdown();
         self.persistence.save();
     }
+}
+
+/// Builds a styled `LayoutJob` highlighting the user-typed prefix in bold (just like YouTube Music).
+fn build_highlighted_suggestion_job(
+    term: &str,
+    typed_lower: &str,
+    palette: &MaterialPalette,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let match_chars = term
+        .chars()
+        .zip(typed_lower.chars())
+        .take_while(|(a, b)| a.to_lowercase().to_string() == b.to_string())
+        .count();
+
+    let split_byte = term
+        .char_indices()
+        .nth(match_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(term.len());
+
+    let (prefix, rest) = term.split_at(split_byte);
+    if !prefix.is_empty() {
+        job.append(
+            prefix,
+            0.0,
+            egui::TextFormat {
+                font_id: semibold_font(14.0),
+                color: palette.on_surface,
+                ..Default::default()
+            },
+        );
+    }
+    if !rest.is_empty() {
+        job.append(
+            rest,
+            0.0,
+            egui::TextFormat {
+                font_id: regular_font(14.0),
+                color: palette.on_surface_variant,
+                ..Default::default()
+            },
+        );
+    }
+    job
 }

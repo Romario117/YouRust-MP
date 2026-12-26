@@ -1,10 +1,12 @@
 use crate::models::{
     AccountLibrary, AlbumDetail, AlbumSummary, AppPersistence, AudioStreamInfo, DiscoverFeed,
-    PlaylistDetail, PlaylistSummary, SearchFilter, Track,
+    PlaylistDetail, PlaylistSummary, SearchFilter, SearchSuggestions, SuggestedItem, Track,
 };
 use anyhow::{Context, Result, anyhow};
 use rustypipe::client::{ClientType, RustyPipe};
-use rustypipe::model::{AlbumItem, AudioCodec, MusicPlaylistItem, Thumbnail, TrackItem, VideoItem};
+use rustypipe::model::{
+    AlbumItem, AudioCodec, MusicItem, MusicPlaylistItem, Thumbnail, TrackItem, VideoItem,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -26,6 +28,8 @@ impl YtmService {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(DESKTOP_UA)
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -711,6 +715,67 @@ impl YtmService {
             Ok(res) => res,
             Err(join_err) => Err(anyhow!("Error de conexión con YouTube Music ({join_err})")),
         }
+    }
+
+    pub async fn search_suggestions(&self, query: String) -> Result<SearchSuggestions> {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(SearchSuggestions::default());
+        }
+
+        self.safe_rp(move |rp| async move {
+            let res = rp
+                .query()
+                .music_search_suggestion(&trimmed)
+                .await
+                .context("No se pudieron cargar sugerencias de búsqueda")?;
+
+            let terms: Vec<String> = res
+                .terms
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .take(6)
+                .collect();
+
+            let mut items = Vec::new();
+            for item in res.items {
+                if items.len() >= 5 {
+                    break;
+                }
+                match item {
+                    MusicItem::Track(t) => {
+                        let mut tr = track_from_item(t);
+                        if !tr.cover_url_thumb.is_empty() {
+                            tr.cover_url_thumb = upscale_cover_url(&tr.cover_url_thumb, 120);
+                        }
+                        items.push(SuggestedItem::Track(tr));
+                    }
+                    MusicItem::Album(a) => {
+                        let mut alb = album_from_item(a);
+                        if !alb.cover_url.is_empty() {
+                            alb.cover_url = upscale_cover_url(&alb.cover_url, 120);
+                        }
+                        items.push(SuggestedItem::Album(alb));
+                    }
+                    MusicItem::Artist(a) => items.push(SuggestedItem::Artist {
+                        name: a.name,
+                        cover_url: best_cover_url(&a.avatar, 120),
+                    }),
+                    MusicItem::Playlist(p) => {
+                        let mut pl = playlist_from_item(p);
+                        if !pl.cover_url.is_empty() {
+                            pl.cover_url = upscale_cover_url(&pl.cover_url, 120);
+                        }
+                        items.push(SuggestedItem::Playlist(pl));
+                    }
+                    MusicItem::User(_) => {}
+                }
+            }
+
+            Ok(SearchSuggestions { terms, items })
+        })
+        .await
     }
 
     pub async fn search(

@@ -43,6 +43,7 @@ pub struct OfflineEntry {
 #[derive(Debug, Default)]
 pub struct OfflineStore {
     entries: Vec<OfflineEntry>,
+    tracks_cache: Vec<Track>,
     by_id: HashMap<String, usize>,
     cover_url_to_id: HashMap<String, String>,
 }
@@ -78,6 +79,7 @@ impl OfflineStore {
 
         let mut store = Self {
             entries: valid,
+            tracks_cache: Vec::new(),
             by_id: HashMap::new(),
             cover_url_to_id: HashMap::new(),
         };
@@ -88,7 +90,10 @@ impl OfflineStore {
     fn rebuild_maps(&mut self) {
         self.by_id.clear();
         self.cover_url_to_id.clear();
+        self.tracks_cache.clear();
+        self.tracks_cache.reserve(self.entries.len());
         for (idx, e) in self.entries.iter().enumerate() {
+            self.tracks_cache.push(e.track.clone());
             self.by_id.insert(e.track.id.clone(), idx);
             if !e.track.cover_url_hd.is_empty() {
                 self.cover_url_to_id
@@ -177,8 +182,8 @@ impl OfflineStore {
         serde_json::from_str(&raw).ok()
     }
 
-    pub fn tracks(&self) -> Vec<Track> {
-        self.entries.iter().map(|e| e.track.clone()).collect()
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks_cache
     }
 
     pub fn len(&self) -> usize {

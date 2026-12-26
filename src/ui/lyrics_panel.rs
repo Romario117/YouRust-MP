@@ -467,7 +467,15 @@ fn render_karaoke_apple_music_lyrics(
                 _ => if is_past { 48.0 } else { 64.0 },
             };
 
-            let font_sz = base_sz + (active_sz - base_sz) * focus;
+            // Quantize to 3 discrete font sizes so egui's permanent FontAtlas never bloats with
+            // dozens of intermediate interpolated glyph sizes during Karaoke transitions.
+            let font_sz: f32 = if focus >= 0.65 {
+                active_sz
+            } else if focus >= 0.25 {
+                ((base_sz + active_sz) * 0.5_f32).round()
+            } else {
+                base_sz
+            };
             let words = build_line_words(line, next_start);
             let singing_end = words
                 .last()

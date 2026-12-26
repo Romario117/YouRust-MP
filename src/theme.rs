@@ -167,6 +167,9 @@ impl MaterialPalette {
         };
 
         visuals.dark_mode = self.dark;
+        // Disable 4x horizontal subpixel glyph copies to cut epaint FontAtlas RAM by ~4x
+        // and keep Windows Segoe UI text crisp.
+        visuals.text_options.subpixel_binning = false;
         visuals.panel_fill = self.surface;
         visuals.window_fill = self.surface_container_high;
         visuals.extreme_bg_color = self.surface_container_lowest;
@@ -295,9 +298,10 @@ pub const MATERIAL_SYMBOLS_ROUNDED_FILLED: &[u8] =
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
+    // Prefer compact static Segoe UI (~960 KB) over variable SegUIVar (~3.4 MB) to reduce RAM.
     let candidates = [
-        ("segoe_ui_var", r"C:\Windows\Fonts\SegUIVar.ttf"),
         ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+        ("segoe_ui_var", r"C:\Windows\Fonts\SegUIVar.ttf"),
     ];
 
     for (name, path) in candidates {

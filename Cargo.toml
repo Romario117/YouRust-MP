@@ -5,7 +5,7 @@ edition = "2024"
 description = "YouRust MP — Reproductor de música de escritorio en Rust con interfaz Material Design 3"
 
 [dependencies]
-eframe = { version = "0.38.1", features = ["persistence"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "clipboard", "links", "persistence", "default_fonts"] }
 egui = "0.38.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp4", "mp3", "vorbis", "wav", "flac"] }

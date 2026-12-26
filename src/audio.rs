@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::runtime::Handle as TokioHandle;
 
 const CHUNK_SIZE: u64 = 256 * 1024; // 256 KB per Range request
+const MAX_CACHED_CHUNKS: usize = 24; // ~6 MB RAM cap per active audio stream
+const PREFETCH_AHEAD_CHUNKS: u64 = 14; // ~3.5 MB lookahead (~3.5 min of 128 kbps AAC)
 pub const AUDIO_BANDS: usize = 32;
 
 type StreamDecoder = Decoder<ChunkedHttpSource>;
@@ -233,6 +235,7 @@ pub struct ChunkedHttpSource {
     total_len: u64,
     pos: u64,
     cache: Arc<Mutex<HashMap<u64, Arc<Vec<u8>>>>>,
+    current_chunk: Arc<AtomicU64>,
     prefetch_cursor: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
 }
@@ -264,16 +267,18 @@ impl ChunkedHttpSource {
         let mut initial_map = HashMap::new();
         initial_map.insert(0, Arc::new(first_chunk));
         let cache = Arc::new(Mutex::new(initial_map));
+        let current_chunk = Arc::new(AtomicU64::new(0));
         let prefetch_cursor = Arc::new(AtomicU64::new(1));
         let cancelled = Arc::new(AtomicBool::new(false));
 
         let total_chunks = total_len.div_ceil(CHUNK_SIZE).max(1);
         on_buffered((1.0 / total_chunks as f32).clamp(0.0, 1.0));
 
-        // Background sequential prefetcher so playback stays stutter-free
+        // Bounded lookahead prefetcher so playback stays stutter-free without hoarding huge mixes in RAM
         let bg_http = http.clone();
         let bg_url = url.clone();
         let bg_cache = Arc::clone(&cache);
+        let bg_cur_chunk = Arc::clone(&current_chunk);
         let bg_cursor = Arc::clone(&prefetch_cursor);
         let bg_cancel = Arc::clone(&cancelled);
         let bg_cb = Arc::clone(&on_buffered);
@@ -284,28 +289,42 @@ impl ChunkedHttpSource {
                     break;
                 }
 
-                // Pick next uncached chunk starting from prefetch_cursor (wrapping around if needed)
-                let start_idx = bg_cursor.load(Ordering::Relaxed).min(total_chunks.saturating_sub(1));
+                let play_idx = bg_cur_chunk.load(Ordering::Relaxed);
+                let window_end = (play_idx + PREFETCH_AHEAD_CHUNKS).min(total_chunks);
+                let start_idx = bg_cursor
+                    .load(Ordering::Relaxed)
+                    .clamp(play_idx, total_chunks.saturating_sub(1));
+
                 let next_missing = {
                     let guard = bg_cache.lock().unwrap();
-                    if guard.len() as u64 >= total_chunks {
-                        bg_cb(1.0);
-                        break;
-                    }
                     let mut found = None;
-                    for offset in 0..total_chunks {
-                        let idx = (start_idx + offset) % total_chunks;
+                    for idx in start_idx..window_end {
                         if !guard.contains_key(&idx) {
                             found = Some(idx);
                             break;
+                        }
+                    }
+                    if found.is_none() {
+                        for idx in play_idx..start_idx.min(window_end) {
+                            if !guard.contains_key(&idx) {
+                                found = Some(idx);
+                                break;
+                            }
                         }
                     }
                     found
                 };
 
                 let Some(idx) = next_missing else {
-                    bg_cb(1.0);
-                    break;
+                    if window_end >= total_chunks {
+                        bg_cb(1.0);
+                        // Still sleep briefly in case user seeks backward to an evicted chunk
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    } else {
+                        bg_cb((window_end as f32 / total_chunks as f32).clamp(0.0, 1.0));
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    continue;
                 };
 
                 let byte_start = idx * CHUNK_SIZE;
@@ -328,16 +347,20 @@ impl ChunkedHttpSource {
                 }
 
                 if let Some(data) = fetched {
-                    let cached_count = {
+                    let cur = bg_cur_chunk.load(Ordering::Relaxed);
+                    let high_water = {
                         let mut guard = bg_cache.lock().unwrap();
-                        guard.insert(idx, Arc::new(data));
-                        guard.len() as u64
+                        insert_chunk_bounded(&mut guard, idx, Arc::new(data), cur);
+                        let mut reach = cur;
+                        while reach < total_chunks && guard.contains_key(&reach) {
+                            reach += 1;
+                        }
+                        reach
                     };
-                    let frac = (cached_count as f32 / total_chunks as f32).clamp(0.0, 1.0);
+                    let frac = (high_water as f32 / total_chunks as f32).clamp(0.0, 1.0);
                     bg_cb(frac);
-                    bg_cursor.store((idx + 1) % total_chunks, Ordering::Relaxed);
+                    bg_cursor.store((idx + 1).min(total_chunks.saturating_sub(1)), Ordering::Relaxed);
                 } else {
-                    // Back off slightly if transient network failure occurred
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
@@ -350,6 +373,7 @@ impl ChunkedHttpSource {
             total_len,
             pos: 0,
             cache,
+            current_chunk,
             prefetch_cursor,
             cancelled,
         })
@@ -401,9 +425,40 @@ impl ChunkedHttpSource {
 
         let arc = Arc::new(data);
         if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(chunk_idx, Arc::clone(&arc));
+            let cur = self.current_chunk.load(Ordering::Relaxed);
+            insert_chunk_bounded(&mut guard, chunk_idx, Arc::clone(&arc), cur);
         }
         Ok(arc)
+    }
+}
+
+/// Inserts a chunk while keeping RAM capped at `MAX_CACHED_CHUNKS` (~6 MB).
+/// Always preserves chunk 0 (container header) and chunks closest to playback.
+fn insert_chunk_bounded(
+    cache: &mut HashMap<u64, Arc<Vec<u8>>>,
+    chunk_idx: u64,
+    data: Arc<Vec<u8>>,
+    play_chunk: u64,
+) {
+    cache.insert(chunk_idx, data);
+    while cache.len() > MAX_CACHED_CHUNKS {
+        let victim = cache
+            .keys()
+            .copied()
+            .filter(|&k| k != 0 && k != chunk_idx && k != play_chunk)
+            .max_by_key(|&k| {
+                // Prefer evicting already-played chunks behind playback before lookahead chunks
+                if k + 2 < play_chunk {
+                    1_000_000 + (play_chunk - k)
+                } else {
+                    k.abs_diff(play_chunk)
+                }
+            });
+        if let Some(v) = victim {
+            cache.remove(&v);
+        } else {
+            break;
+        }
     }
 }
 
@@ -414,6 +469,7 @@ impl Read for ChunkedHttpSource {
         }
 
         let chunk_idx = self.pos / CHUNK_SIZE;
+        self.current_chunk.store(chunk_idx, Ordering::Relaxed);
         let offset = (self.pos % CHUNK_SIZE) as usize;
         let chunk = self.get_or_fetch_chunk(chunk_idx)?;
         if offset >= chunk.len() {
@@ -442,6 +498,8 @@ impl Seek for ChunkedHttpSource {
             ));
         }
         self.pos = (new_pos as u64).min(self.total_len);
+        self.current_chunk
+            .store(self.pos / CHUNK_SIZE, Ordering::Relaxed);
         Ok(self.pos)
     }
 }
