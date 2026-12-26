@@ -1432,10 +1432,55 @@ impl YtmApp {
         }
     }
 
+    fn apply_compact_window_bounds(&self, target: Vec2, growing: bool, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        if growing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(target));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(target));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(target));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::EnableButtons {
+            close: true,
+            minimized: true,
+            maximize: false,
+        });
+        let level = if self.persistence.compact_always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    fn current_compact_size(&self) -> Vec2 {
+        match self.player_mode {
+            PlayerViewMode::Mini => {
+                if self.mini_show_lyrics {
+                    Vec2::from(PlayerViewMode::Mini.expanded_size())
+                } else {
+                    Vec2::from(PlayerViewMode::Mini.default_size())
+                }
+            }
+            PlayerViewMode::Micro => {
+                if self.micro_show_queue {
+                    Vec2::from(PlayerViewMode::Micro.expanded_size())
+                } else {
+                    Vec2::from(PlayerViewMode::Micro.default_size())
+                }
+            }
+            PlayerViewMode::Classic => Vec2::from(PlayerViewMode::Classic.default_size()),
+        }
+    }
+
     fn set_player_mode(&mut self, target: PlayerViewMode, ctx: &egui::Context) {
         if target == self.player_mode {
             return;
         }
+        let prev_size = self.current_compact_size();
         if self.player_mode == PlayerViewMode::Classic {
             let (is_max, inner_sz) = ctx.input(|i| {
                 let vp = i.viewport();
@@ -1459,9 +1504,16 @@ impl YtmApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::Normal,
                 ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::INFINITY));
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
                     PlayerViewMode::Classic.min_size(),
                 )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::EnableButtons {
+                    close: true,
+                    minimized: true,
+                    maximize: true,
+                });
                 if self.saved_classic_maximized {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                 } else {
@@ -1471,55 +1523,24 @@ impl YtmApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
                 }
             }
-            PlayerViewMode::Mini => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
-                    PlayerViewMode::Mini.min_size(),
-                )));
-                let h = if self.mini_show_lyrics { 760.0 } else { 520.0 };
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(368.0, h)));
-                let level = if self.persistence.compact_always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                };
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-            }
-            PlayerViewMode::Micro => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
-                    PlayerViewMode::Micro.min_size(),
-                )));
-                let h = if self.micro_show_queue { 456.0 } else { 162.0 };
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(372.0, h)));
-                let level = if self.persistence.compact_always_on_top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                };
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            PlayerViewMode::Mini | PlayerViewMode::Micro => {
+                let target_sz = self.current_compact_size();
+                let growing = target_sz.x > prev_size.x || target_sz.y > prev_size.y;
+                self.apply_compact_window_bounds(target_sz, growing, ctx);
             }
         }
     }
 
     fn toggle_mini_lyrics(&mut self, ctx: &egui::Context) {
         self.mini_show_lyrics = !self.mini_show_lyrics;
-        let cur_w = ctx
-            .input(|i| i.viewport().inner_rect.map(|r| r.width()))
-            .unwrap_or(368.0)
-            .clamp(332.0, 520.0);
-        let target_h = if self.mini_show_lyrics { 760.0 } else { 520.0 };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(cur_w, target_h)));
+        let target_sz = self.current_compact_size();
+        self.apply_compact_window_bounds(target_sz, self.mini_show_lyrics, ctx);
     }
 
     fn toggle_micro_queue(&mut self, ctx: &egui::Context) {
         self.micro_show_queue = !self.micro_show_queue;
-        let cur_w = ctx
-            .input(|i| i.viewport().inner_rect.map(|r| r.width()))
-            .unwrap_or(372.0)
-            .clamp(336.0, 520.0);
-        let target_h = if self.micro_show_queue { 456.0 } else { 162.0 };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(cur_w, target_h)));
+        let target_sz = self.current_compact_size();
+        self.apply_compact_window_bounds(target_sz, self.micro_show_queue, ctx);
     }
 
     fn toggle_compact_always_on_top(&mut self, ctx: &egui::Context) {
@@ -2701,8 +2722,19 @@ impl eframe::App for YtmApp {
 
         let palette = self.current_palette;
 
-        // 4B. COMPACT MODES (Mini Player & Micro Widget — single-window morph, zero extra RAM)
+        // 4B. COMPACT MODES (Mini Player & Micro Widget — single-window morph, fixed size, zero extra RAM)
         if self.player_mode != PlayerViewMode::Classic {
+            // Guard against OS shortcuts (e.g. Win+Up) or initial maximized state overriding compact bounds
+            let (is_max, cur_sz) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.maximized.unwrap_or(false), vp.inner_rect.map(|r| r.size()))
+            });
+            let expected = self.current_compact_size();
+            let oversized = cur_sz.is_some_and(|s| s.x > expected.x + 24.0 || s.y > expected.y + 24.0);
+            if is_max || oversized {
+                self.apply_compact_window_bounds(expected, false, &ctx);
+            }
+
             let mut compact_lazy_covers: Vec<String> = Vec::new();
             let mut compact_act = CompactPlayerAction::None;
             let margin = if self.player_mode == PlayerViewMode::Mini {

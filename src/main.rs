@@ -34,8 +34,14 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size(start_mode.min_size())
         .with_icon(Arc::new(generate_app_icon()));
 
-    if start_mode != models::PlayerViewMode::Classic && startup_cfg.compact_always_on_top {
-        viewport = viewport.with_always_on_top();
+    if start_mode != models::PlayerViewMode::Classic {
+        viewport = viewport
+            .with_max_inner_size(start_mode.default_size())
+            .with_resizable(false)
+            .with_maximize_button(false);
+        if startup_cfg.compact_always_on_top {
+            viewport = viewport.with_always_on_top();
+        }
     }
 
     let options = eframe::NativeOptions {

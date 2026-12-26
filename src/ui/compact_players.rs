@@ -57,7 +57,9 @@ pub fn render_mini_player(
     lyrics_state: &mut LyricsViewState,
 ) -> CompactPlayerAction {
     let mut action = CompactPlayerAction::None;
+    ui.spacing_mut().item_spacing.y = 4.0;
     let avail_w = ui.available_width().max(260.0);
+    let avail_h = ui.available_height().max(420.0);
 
     // 1. Minimal top header: brand badge + Pin / Micro Widget / Expand to Classic
     ui.horizontal(|ui| {
@@ -120,16 +122,21 @@ pub fn render_mini_player(
         });
     });
 
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
-    // 2. Centered square HD album cover with Material You glow
-    let art_sz = (avail_w - 56.0).clamp(164.0, 224.0);
+    // 2. Centered square HD album cover with Material You glow (height-aware so bottom controls never clip)
+    let max_art_by_h = if show_lyrics {
+        210.0
+    } else {
+        (avail_h - 275.0).max(150.0)
+    };
+    let art_sz = (avail_w - 56.0).min(max_art_by_h).clamp(150.0, 218.0);
     ui.vertical_centered(|ui| {
         let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_sz), Sense::hover());
         paint_cover_art(ui, art_rect, cover_hd, palette, 20, true);
     });
 
-    ui.add_space(14.0);
+    ui.add_space(10.0);
 
     // 3. Title + Artist + Favorite heart
     ui.horizontal(|ui| {
@@ -184,7 +191,7 @@ pub fn render_mini_player(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     // 4. Audio-reactive Timeline + Timestamps
     let dur = audio.duration_secs.max(
@@ -230,7 +237,7 @@ pub fn render_mini_player(
         });
     });
 
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
     // 5. ALL 5 Transport Controls centered (Shuffle · Prev · Play FAB · Next · Repeat)
     let controls_w = 34.0 + 38.0 + 50.0 + 38.0 + 34.0 + 10.0 * 4.0;
@@ -283,7 +290,7 @@ pub fn render_mini_player(
         }
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // 6. Bottom Utility Row: Lyrics Drawer Toggle on Left | Mute + Volume Slider on Right
     ui.horizontal(|ui| {
@@ -366,6 +373,7 @@ pub fn render_micro_widget(
     lazy_covers: &mut Vec<String>,
 ) -> CompactPlayerAction {
     let mut action = CompactPlayerAction::None;
+    ui.spacing_mut().item_spacing.y = 4.0;
     let avail_w = ui.available_width().max(280.0);
 
     // 1. Top Row: 56px Artwork + Title/Artist + Pin/Mini/Expand chrome icons

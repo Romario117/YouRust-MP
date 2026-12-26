@@ -276,16 +276,24 @@ impl PlayerViewMode {
     pub fn default_size(self) -> [f32; 2] {
         match self {
             Self::Classic => [1280.0, 820.0],
-            Self::Mini => [368.0, 520.0],
-            Self::Micro => [372.0, 162.0],
+            Self::Mini => [368.0, 540.0],
+            Self::Micro => [376.0, 176.0],
+        }
+    }
+
+    pub fn expanded_size(self) -> [f32; 2] {
+        match self {
+            Self::Classic => [1280.0, 820.0],
+            Self::Mini => [368.0, 776.0],
+            Self::Micro => [376.0, 472.0],
         }
     }
 
     pub fn min_size(self) -> [f32; 2] {
         match self {
             Self::Classic => [920.0, 620.0],
-            Self::Mini => [332.0, 480.0],
-            Self::Micro => [336.0, 152.0],
+            Self::Mini => [368.0, 540.0],
+            Self::Micro => [376.0, 176.0],
         }
     }
 }
