@@ -58,7 +58,7 @@ Para ver tus **Me gusta**, **Playlists**, **Álbumes guardados** e **Historial**
 - **Letras Karaoke (Beta):** activa la animación palabra por palabra estilo Apple Music en **Funciones experimentales**.
 - **Discord Rich Presence:** activa o desactiva tu estado en vivo con un clic (solo requiere tener Discord de escritorio abierto).
 - **Tema y color dinámico:** usa los iconos de paleta y sol/luna al pie de la barra izquierda.
-- **Versión y licencias:** pulsa **`v0.1.0 · Acerca de y Licencias`** arriba a la derecha en Ajustes.
+- **Versión y licencias:** pulsa **`v0.1.1 · Acerca de y Licencias`** arriba a la derecha en Ajustes.
 
 ### 5. Atajos de teclado
 
