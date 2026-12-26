@@ -1,7 +1,7 @@
 use crate::audio::AudioSnapshot;
 use crate::discord::DiscordStatus;
 use crate::icons::{Icon, paint_icon};
-use crate::models::{AccountLibrary, TimelineStyle, Track};
+use crate::models::{AccountLibrary, PlayerViewMode, TimelineStyle, Track};
 use crate::theme::{MaterialPalette, with_alpha};
 use crate::ui::widgets::{
     TimelineAudio, m3_chip, m3_pill_button, paint_timeline_preview, regular_font, semibold_font,
@@ -24,6 +24,8 @@ pub enum SettingsAction {
     GoToLibrary,
     SetDiscordEnabled(bool),
     SetTimelineStyle(TimelineStyle),
+    SetStartupPlayerMode(PlayerViewMode),
+    PreviewPlayerMode(PlayerViewMode),
     SetKaraokeLyricsBeta(bool),
     OpenAboutDialog,
 }
@@ -45,6 +47,7 @@ pub fn render_settings_view(
     discord_enabled: &mut bool,
     discord_status: &DiscordStatus,
     timeline_style: TimelineStyle,
+    startup_player_mode: PlayerViewMode,
     karaoke_lyrics_beta: &mut bool,
     audio: &AudioSnapshot,
     current_track: Option<&Track>,
@@ -691,6 +694,199 @@ pub fn render_settings_view(
                             render_style_card(ui, style, &mut action);
                         }
                     }
+                });
+
+            ui.add_space(18.0);
+
+            // ============================================================
+            // CARD 3B: STARTUP PLAYER MODE (CLASSIC / MINI / MICRO WIDGET)
+            // ============================================================
+            Frame::new()
+                .fill(palette.surface_container_low)
+                .corner_radius(CornerRadius::same(24))
+                .stroke(Stroke::new(1.0, with_alpha(palette.outline_variant, 140)))
+                .inner_margin(Margin::same(22))
+                .show(ui, |ui| {
+                    let parent_w = (ui.available_width() - 4.0).max(280.0);
+                    ui.set_width(parent_w);
+                    ui.set_max_width(parent_w);
+
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::MiniPlayer, palette.primary);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Modo de inicio del reproductor")
+                                .font(semibold_font(17.0))
+                                .color(palette.on_surface),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Frame::new()
+                                .fill(palette.primary_container)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(startup_player_mode.short_label())
+                                            .font(semibold_font(11.5))
+                                            .color(palette.on_primary_container),
+                                    );
+                                });
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Elige con qué interfaz prefieres que se abra YouRust MP al iniciar (por defecto: Clásico). Tu preferencia se guarda automáticamente.",
+                        )
+                        .font(regular_font(13.0))
+                        .color(palette.on_surface_variant),
+                    );
+                    ui.add_space(14.0);
+
+                    let gap = 10.0;
+                    let three_cols = parent_w >= 680.0;
+                    let card_w = if three_cols {
+                        ((parent_w - gap * 2.0) / 3.0).floor().max(180.0)
+                    } else {
+                        parent_w
+                    };
+
+                    let render_mode_card =
+                        |ui: &mut Ui, mode: PlayerViewMode, action: &mut SettingsAction| {
+                            let selected = startup_player_mode == mode;
+                            let icon = match mode {
+                                PlayerViewMode::Classic => Icon::NowPlaying,
+                                PlayerViewMode::Mini => Icon::MiniPlayer,
+                                PlayerViewMode::Micro => Icon::MicroWidget,
+                            };
+                            let fill = if selected {
+                                with_alpha(palette.primary_container, 130)
+                            } else {
+                                palette.surface_container
+                            };
+                            let border = if selected {
+                                Stroke::new(1.5, palette.primary)
+                            } else {
+                                Stroke::new(1.0, with_alpha(palette.outline_variant, 150))
+                            };
+
+                            let card_h = if three_cols { 108.0 } else { 88.0 };
+                            let resp = ui.allocate_ui_with_layout(
+                                egui::vec2(card_w, card_h),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_min_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    Frame::new()
+                                        .fill(fill)
+                                        .corner_radius(CornerRadius::same(16))
+                                        .stroke(border)
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(egui::vec2(
+                                                (card_w - 28.0).max(120.0),
+                                                (card_h - 24.0).max(58.0),
+                                            ));
+                                            ui.horizontal(|ui| {
+                                                let (ir, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(18.0),
+                                                    Sense::hover(),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    icon,
+                                                    if selected {
+                                                        palette.primary
+                                                    } else {
+                                                        palette.on_surface_variant
+                                                    },
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(mode.label())
+                                                        .font(semibold_font(13.5))
+                                                        .color(if selected {
+                                                            palette.on_primary_container
+                                                        } else {
+                                                            palette.on_surface
+                                                        }),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(mode.description())
+                                                    .font(regular_font(12.0))
+                                                    .color(if selected {
+                                                        with_alpha(
+                                                            palette.on_primary_container,
+                                                            210,
+                                                        )
+                                                    } else {
+                                                        palette.on_surface_variant
+                                                    }),
+                                            );
+                                        });
+                                },
+                            );
+                            let click = ui.interact(
+                                resp.response.rect,
+                                ui.make_persistent_id(("startup_player_mode", mode.short_label())),
+                                Sense::click(),
+                            );
+                            if click.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if click.clicked() {
+                                *action = SettingsAction::SetStartupPlayerMode(mode);
+                            }
+                        };
+
+                    if three_cols {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for mode in PlayerViewMode::ALL {
+                                render_mode_card(ui, mode, &mut action);
+                            }
+                        });
+                    } else {
+                        for (idx, mode) in PlayerViewMode::ALL.into_iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(8.0);
+                            }
+                            render_mode_card(ui, mode, &mut action);
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                        if m3_chip(
+                            ui,
+                            palette,
+                            "Probar Mini reproductor ahora",
+                            false,
+                            Some(Icon::MiniPlayer),
+                        )
+                        .clicked()
+                        {
+                            action = SettingsAction::PreviewPlayerMode(PlayerViewMode::Mini);
+                        }
+                        if m3_chip(
+                            ui,
+                            palette,
+                            "Probar Micro (Widget) ahora",
+                            false,
+                            Some(Icon::MicroWidget),
+                        )
+                        .clicked()
+                        {
+                            action = SettingsAction::PreviewPlayerMode(PlayerViewMode::Micro);
+                        }
+                    });
                 });
 
             ui.add_space(18.0);

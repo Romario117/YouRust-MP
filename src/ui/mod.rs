@@ -1,3 +1,4 @@
+pub mod compact_players;
 pub mod explore;
 pub mod lyrics_panel;
 pub mod now_playing;
@@ -13,13 +14,16 @@ use crate::icons::{Icon, paint_icon};
 use crate::lyrics::fetch_lyrics;
 use crate::models::{
     AccountLibrary, AlbumDetail, AlbumSummary, AppPersistence, DEFAULT_DISCORD_CLIENT_ID,
-    DiscoverFeed, LyricsData, PlaylistDetail, PlaylistSummary, RepeatMode, SearchFilter,
-    SearchSuggestions, SuggestedItem, TimelineStyle, Track, format_time,
+    DiscoverFeed, LyricsData, PlayerViewMode, PlaylistDetail, PlaylistSummary, RepeatMode,
+    SearchFilter, SearchSuggestions, SuggestedItem, TimelineStyle, Track, format_time,
 };
 use crate::offline::{
     OfflineEntry, OfflineStatus, OfflineStore, download_track_offline, format_bytes,
 };
 use crate::theme::{DEFAULT_SEED_RGB, MaterialPalette, configure_fonts, extract_seed_color, with_alpha};
+use crate::ui::compact_players::{
+    CompactPlayerAction, render_micro_widget, render_mini_player,
+};
 use crate::ui::explore::{
     ExploreAction, LibraryAction, LibraryTab, QueuePageAction, render_explore_view,
     render_library_view, render_queue_page,
@@ -120,6 +124,11 @@ pub struct YtmApp {
     // Navigation & layout
     nav_tab: NavTab,
     library_tab: LibraryTab,
+    player_mode: PlayerViewMode,
+    mini_show_lyrics: bool,
+    micro_show_queue: bool,
+    saved_classic_size: Option<Vec2>,
+    saved_classic_maximized: bool,
     show_side_panel: bool,
     side_panel_tab: SidePanelTab,
     focus_search_requested: bool,
@@ -222,6 +231,7 @@ impl YtmApp {
             DEFAULT_DISCORD_CLIENT_ID.to_string(),
         );
         let discord_enabled_ui = persistence.discord_rpc_enabled;
+        let start_mode = persistence.startup_player_mode;
         let ytm = YtmService::new();
         let offline = OfflineStore::load();
         let initial_lib_tab = if offline.len() > 0 {
@@ -244,6 +254,11 @@ impl YtmApp {
             palette_applied_once: true,
             nav_tab: NavTab::Explore,
             library_tab: initial_lib_tab,
+            player_mode: start_mode,
+            mini_show_lyrics: false,
+            micro_show_queue: false,
+            saved_classic_size: None,
+            saved_classic_maximized: false,
             show_side_panel: true,
             side_panel_tab: SidePanelTab::Lyrics,
             focus_search_requested: false,
@@ -1417,14 +1432,141 @@ impl YtmApp {
         }
     }
 
+    fn set_player_mode(&mut self, target: PlayerViewMode, ctx: &egui::Context) {
+        if target == self.player_mode {
+            return;
+        }
+        if self.player_mode == PlayerViewMode::Classic {
+            let (is_max, inner_sz) = ctx.input(|i| {
+                let vp = i.viewport();
+                (vp.maximized.unwrap_or(false), vp.inner_rect.map(|r| r.size()))
+            });
+            self.saved_classic_maximized = is_max;
+            if !is_max {
+                if let Some(sz) = inner_sz {
+                    if sz.x >= 900.0 && sz.y >= 600.0 {
+                        self.saved_classic_size = Some(sz);
+                    }
+                }
+            }
+            self.dismiss_suggestions();
+            self.show_about_dialog = false;
+        }
+
+        self.player_mode = target;
+        match target {
+            PlayerViewMode::Classic => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+                    PlayerViewMode::Classic.min_size(),
+                )));
+                if self.saved_classic_maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                } else {
+                    let restore = self
+                        .saved_classic_size
+                        .unwrap_or_else(|| Vec2::from(PlayerViewMode::Classic.default_size()));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+                }
+            }
+            PlayerViewMode::Mini => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+                    PlayerViewMode::Mini.min_size(),
+                )));
+                let h = if self.mini_show_lyrics { 760.0 } else { 520.0 };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(368.0, h)));
+                let level = if self.persistence.compact_always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            }
+            PlayerViewMode::Micro => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+                    PlayerViewMode::Micro.min_size(),
+                )));
+                let h = if self.micro_show_queue { 456.0 } else { 162.0 };
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(372.0, h)));
+                let level = if self.persistence.compact_always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            }
+        }
+    }
+
+    fn toggle_mini_lyrics(&mut self, ctx: &egui::Context) {
+        self.mini_show_lyrics = !self.mini_show_lyrics;
+        let cur_w = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+            .unwrap_or(368.0)
+            .clamp(332.0, 520.0);
+        let target_h = if self.mini_show_lyrics { 760.0 } else { 520.0 };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(cur_w, target_h)));
+    }
+
+    fn toggle_micro_queue(&mut self, ctx: &egui::Context) {
+        self.micro_show_queue = !self.micro_show_queue;
+        let cur_w = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.width()))
+            .unwrap_or(372.0)
+            .clamp(336.0, 520.0);
+        let target_h = if self.micro_show_queue { 456.0 } else { 162.0 };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(cur_w, target_h)));
+    }
+
+    fn toggle_compact_always_on_top(&mut self, ctx: &egui::Context) {
+        self.persistence.compact_always_on_top = !self.persistence.compact_always_on_top;
+        self.persistence.save();
+        if self.player_mode != PlayerViewMode::Classic {
+            let level = if self.persistence.compact_always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context, audio: &AudioSnapshot) {
         let typing = ctx.egui_wants_keyboard_input();
 
-        ctx.input(|i| {
-            if i.modifiers.ctrl && i.key_pressed(Key::F) {
-                self.focus_search_requested = true;
-            }
+        let (ctrl_f, ctrl_m, ctrl_shift_m) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(Key::F),
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::M),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::M),
+            )
         });
+
+        if ctrl_f && self.player_mode == PlayerViewMode::Classic {
+            self.focus_search_requested = true;
+        }
+        if ctrl_m {
+            let next = if self.player_mode == PlayerViewMode::Mini {
+                PlayerViewMode::Classic
+            } else {
+                PlayerViewMode::Mini
+            };
+            self.set_player_mode(next, ctx);
+            return;
+        }
+        if ctrl_shift_m {
+            let next = if self.player_mode == PlayerViewMode::Micro {
+                PlayerViewMode::Classic
+            } else {
+                PlayerViewMode::Micro
+            };
+            self.set_player_mode(next, ctx);
+            return;
+        }
 
         if typing {
             return;
@@ -1437,7 +1579,7 @@ impl YtmApp {
                 !i.modifiers.ctrl && i.key_pressed(Key::ArrowRight),
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::M),
+                !i.modifiers.ctrl && i.key_pressed(Key::M),
                 i.modifiers.ctrl && i.key_pressed(Key::ArrowRight),
                 i.modifiers.ctrl && i.key_pressed(Key::ArrowLeft),
             )
@@ -2461,6 +2603,34 @@ impl YtmApp {
                         self.side_panel_tab = SidePanelTab::Lyrics;
                     }
                 }
+
+                if m3_icon_button(
+                    ui,
+                    &palette,
+                    Icon::MicroWidget,
+                    32.0,
+                    false,
+                    false,
+                    "Micro reproductor tipo widget (Ctrl+Shift+M)",
+                )
+                .clicked()
+                {
+                    self.set_player_mode(PlayerViewMode::Micro, &ctx);
+                }
+
+                if m3_icon_button(
+                    ui,
+                    &palette,
+                    Icon::MiniPlayer,
+                    32.0,
+                    false,
+                    false,
+                    "Mini reproductor (Ctrl+M)",
+                )
+                .clicked()
+                {
+                    self.set_player_mode(PlayerViewMode::Mini, &ctx);
+                }
             },
         );
     }
@@ -2507,8 +2677,11 @@ impl eframe::App for YtmApp {
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let animated_timeline = self.persistence.timeline_style != TimelineStyle::Classic;
         let karaoke_visible = self.persistence.karaoke_lyrics_beta
-            && (self.nav_tab == NavTab::NowPlaying
-                || (self.show_side_panel && self.side_panel_tab == SidePanelTab::Lyrics));
+            && ((self.player_mode == PlayerViewMode::Mini && self.mini_show_lyrics)
+                || (self.player_mode == PlayerViewMode::Classic
+                    && (self.nav_tab == NavTab::NowPlaying
+                        || (self.show_side_panel
+                            && self.side_panel_tab == SidePanelTab::Lyrics))));
         if minimized {
             // Low-power background wakeups while minimized (audio & Discord stay active)
             if audio.is_playing || audio.is_loading {
@@ -2518,7 +2691,7 @@ impl eframe::App for YtmApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if audio.is_playing || audio.is_loading {
             ctx.request_repaint_after(Duration::from_millis(55));
-        } else if self.nav_tab == NavTab::Settings {
+        } else if self.player_mode == PlayerViewMode::Classic && self.nav_tab == NavTab::Settings {
             // Keep Settings live timeline preview cards gently animated
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -2527,6 +2700,145 @@ impl eframe::App for YtmApp {
         self.handle_shortcuts(&ctx, &audio);
 
         let palette = self.current_palette;
+
+        // 4B. COMPACT MODES (Mini Player & Micro Widget — single-window morph, zero extra RAM)
+        if self.player_mode != PlayerViewMode::Classic {
+            let mut compact_lazy_covers: Vec<String> = Vec::new();
+            let mut compact_act = CompactPlayerAction::None;
+            let margin = if self.player_mode == PlayerViewMode::Mini {
+                Margin::symmetric(16, 12)
+            } else {
+                Margin::symmetric(14, 10)
+            };
+
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(palette.surface).inner_margin(margin))
+                .show(ui, |ui| {
+                    let cur_track = self.current_track.clone();
+                    let is_fav = cur_track
+                        .as_ref()
+                        .is_some_and(|t| self.persistence.is_favorite(&t.id));
+
+                    match self.player_mode {
+                        PlayerViewMode::Mini => {
+                            let cover_hd = cur_track.as_ref().and_then(|t| {
+                                self.covers
+                                    .get(&t.cover_url_hd)
+                                    .or_else(|| self.covers.get(&t.cover_url_thumb))
+                            });
+                            let cur_lyrics =
+                                cur_track.as_ref().and_then(|t| self.lyrics_cache.get(&t.id));
+                            let lyr_loading = cur_track.as_ref().is_some_and(|t| {
+                                self.lyrics_loading_id.as_deref() == Some(t.id.as_str())
+                            });
+                            compact_act = render_mini_player(
+                                ui,
+                                &palette,
+                                cur_track.as_ref(),
+                                cover_hd,
+                                &audio,
+                                self.persistence.timeline_style,
+                                &mut self.scrubbing_secs,
+                                self.persistence.shuffle,
+                                self.persistence.repeat_mode,
+                                is_fav,
+                                self.persistence.compact_always_on_top,
+                                self.mini_show_lyrics,
+                                cur_lyrics,
+                                lyr_loading,
+                                self.persistence.karaoke_lyrics_beta,
+                                &mut self.lyrics_state,
+                            );
+                        }
+                        PlayerViewMode::Micro => {
+                            let cover_thumb = cur_track.as_ref().and_then(|t| {
+                                self.covers
+                                    .get(&t.cover_url_thumb)
+                                    .or_else(|| self.covers.get(&t.cover_url_hd))
+                            });
+                            compact_act = render_micro_widget(
+                                ui,
+                                &palette,
+                                cur_track.as_ref(),
+                                cover_thumb,
+                                &audio,
+                                self.persistence.timeline_style,
+                                &mut self.scrubbing_secs,
+                                self.persistence.shuffle,
+                                is_fav,
+                                self.persistence.compact_always_on_top,
+                                self.micro_show_queue,
+                                &self.queue,
+                                self.queue_index,
+                                &self.covers,
+                                &mut compact_lazy_covers,
+                            );
+                        }
+                        PlayerViewMode::Classic => {}
+                    }
+                });
+
+            match compact_act {
+                CompactPlayerAction::TogglePlay => self.audio.toggle_play(),
+                CompactPlayerAction::Prev => self.play_prev(&audio, &ctx),
+                CompactPlayerAction::Next => self.play_next(false, &ctx),
+                CompactPlayerAction::Seek(s) => self.audio.seek(s),
+                CompactPlayerAction::ToggleShuffle => {
+                    self.persistence.shuffle = !self.persistence.shuffle;
+                    self.persistence.save();
+                }
+                CompactPlayerAction::CycleRepeat => {
+                    self.persistence.repeat_mode = self.persistence.repeat_mode.cycle();
+                    self.persistence.save();
+                }
+                CompactPlayerAction::ToggleFavorite(t) => {
+                    let _ = self.persistence.toggle_favorite(&t);
+                }
+                CompactPlayerAction::SetVolume(v) => {
+                    self.audio.set_volume(v);
+                    self.persistence.volume = v;
+                }
+                CompactPlayerAction::ToggleMute => self.audio.toggle_mute(),
+                CompactPlayerAction::ToggleLyrics => self.toggle_mini_lyrics(&ctx),
+                CompactPlayerAction::ToggleQueue => self.toggle_micro_queue(&ctx),
+                CompactPlayerAction::PlayQueueIndex(idx) => {
+                    if let Some(t) = self.queue.get(idx).cloned() {
+                        self.queue_index = Some(idx);
+                        self.start_track_playback(t, &ctx);
+                    }
+                }
+                CompactPlayerAction::RemoveQueueIndex(idx) => {
+                    if idx < self.queue.len() {
+                        self.queue.remove(idx);
+                        if let Some(qi) = self.queue_index {
+                            if idx < qi {
+                                self.queue_index = Some(qi - 1);
+                            } else if idx == qi {
+                                self.queue_index = None;
+                            }
+                        }
+                    }
+                }
+                CompactPlayerAction::ClearQueue => {
+                    self.queue.clear();
+                    self.queue_index = None;
+                }
+                CompactPlayerAction::ReloadLyrics => {
+                    if let Some(t) = self.current_track.clone() {
+                        self.lyrics_cache.remove(&t.id);
+                        self.request_lyrics(t, ctx.clone());
+                    }
+                }
+                CompactPlayerAction::ToggleAlwaysOnTop => self.toggle_compact_always_on_top(&ctx),
+                CompactPlayerAction::SwitchMode(mode) => self.set_player_mode(mode, &ctx),
+                CompactPlayerAction::None => {}
+            }
+
+            for url in compact_lazy_covers {
+                self.request_image(&url, false, &ctx);
+            }
+            return;
+        }
 
         // 5. BOTTOM MATERIAL 3 FLOATING PLAYER DOCK (clear bottom separation from Windows taskbar)
         Panel::bottom("ytm_bottom_player")
@@ -2733,10 +3045,6 @@ impl eframe::App for YtmApp {
                             cur_track.as_ref(),
                             cover_hd,
                             &audio,
-                            self.persistence.timeline_style,
-                            &mut self.scrubbing_secs,
-                            self.persistence.shuffle,
-                            self.persistence.repeat_mode,
                             is_fav,
                             off_st,
                             cur_lyrics,
@@ -2746,19 +3054,7 @@ impl eframe::App for YtmApp {
                         );
 
                         match np_act {
-                            NowPlayingAction::TogglePlay => self.audio.toggle_play(),
-                            NowPlayingAction::Prev => self.play_prev(&audio, &ctx),
-                            NowPlayingAction::Next => self.play_next(false, &ctx),
                             NowPlayingAction::Seek(s) => self.audio.seek(s),
-                            NowPlayingAction::ToggleShuffle => {
-                                self.persistence.shuffle = !self.persistence.shuffle;
-                                self.persistence.save();
-                            }
-                            NowPlayingAction::CycleRepeat => {
-                                self.persistence.repeat_mode =
-                                    self.persistence.repeat_mode.cycle();
-                                self.persistence.save();
-                            }
                             NowPlayingAction::ToggleFavorite(t) => {
                                 let added = self.persistence.toggle_favorite(&t);
                                 self.show_toast(if added {
@@ -2789,6 +3085,9 @@ impl eframe::App for YtmApp {
                             }
                             NowPlayingAction::GoExplore => {
                                 self.nav_tab = NavTab::Explore;
+                            }
+                            NowPlayingAction::SetPlayerMode(mode) => {
+                                self.set_player_mode(mode, &ctx);
                             }
                             NowPlayingAction::None => {}
                         }
@@ -3026,6 +3325,7 @@ impl eframe::App for YtmApp {
                             &mut self.discord_enabled_ui,
                             &discord_status,
                             self.persistence.timeline_style,
+                            self.persistence.startup_player_mode,
                             &mut self.persistence.karaoke_lyrics_beta,
                             &audio,
                             cur_track,
@@ -3104,6 +3404,17 @@ impl eframe::App for YtmApp {
                                     "Línea de tiempo: {}",
                                     style.label()
                                 ));
+                            }
+                            SettingsAction::SetStartupPlayerMode(mode) => {
+                                self.persistence.startup_player_mode = mode;
+                                self.persistence.save();
+                                self.show_toast(format!(
+                                    "Modo de inicio guardado: {}",
+                                    mode.label()
+                                ));
+                            }
+                            SettingsAction::PreviewPlayerMode(mode) => {
+                                self.set_player_mode(mode, &ctx);
                             }
                             SettingsAction::SetKaraokeLyricsBeta(enabled) => {
                                 self.persistence.karaoke_lyrics_beta = enabled;

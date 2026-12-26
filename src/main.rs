@@ -26,14 +26,21 @@ fn main() -> eframe::Result<()> {
 
     let rt_handle = runtime.handle().clone();
 
-    let viewport = egui::ViewportBuilder::default()
+    let startup_cfg = models::AppPersistence::load();
+    let start_mode = startup_cfg.startup_player_mode;
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("YouRust MP")
-        .with_inner_size([1280.0, 820.0])
-        .with_min_inner_size([920.0, 620.0])
+        .with_inner_size(start_mode.default_size())
+        .with_min_inner_size(start_mode.min_size())
         .with_icon(Arc::new(generate_app_icon()));
+
+    if start_mode != models::PlayerViewMode::Classic && startup_cfg.compact_always_on_top {
+        viewport = viewport.with_always_on_top();
+    }
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: start_mode == models::PlayerViewMode::Classic,
         ..Default::default()
     };
 

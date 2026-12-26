@@ -238,6 +238,58 @@ impl TimelineStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlayerViewMode {
+    #[default]
+    Classic,
+    Mini,
+    Micro,
+}
+
+impl PlayerViewMode {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Mini, Self::Micro];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Clásico (por defecto)",
+            Self::Mini => "Mini reproductor",
+            Self::Micro => "Micro reproductor (Widget)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Classic => "Clásico",
+            Self::Mini => "Mini",
+            Self::Micro => "Widget",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Classic => "Ventana completa con Explorar, Biblioteca, Ahora sonando y barra inferior.",
+            Self::Mini => "Reproductor vertical compacto con carátula HD, todos los controles y letra desplegable debajo.",
+            Self::Micro => "Widget horizontal ultra compacto con controles esenciales y cola de reproducción debajo.",
+        }
+    }
+
+    pub fn default_size(self) -> [f32; 2] {
+        match self {
+            Self::Classic => [1280.0, 820.0],
+            Self::Mini => [368.0, 520.0],
+            Self::Micro => [372.0, 162.0],
+        }
+    }
+
+    pub fn min_size(self) -> [f32; 2] {
+        match self {
+            Self::Classic => [920.0, 620.0],
+            Self::Mini => [332.0, 480.0],
+            Self::Micro => [336.0, 152.0],
+        }
+    }
+}
+
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1585888722778329200";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +305,8 @@ pub struct AppPersistence {
     pub discord_rpc_enabled: bool,
     pub timeline_style: TimelineStyle,
     pub karaoke_lyrics_beta: bool,
+    pub startup_player_mode: PlayerViewMode,
+    pub compact_always_on_top: bool,
 }
 
 impl Default for AppPersistence {
@@ -268,6 +322,8 @@ impl Default for AppPersistence {
             discord_rpc_enabled: true,
             timeline_style: TimelineStyle::Wave,
             karaoke_lyrics_beta: false,
+            startup_player_mode: PlayerViewMode::Classic,
+            compact_always_on_top: true,
         }
     }
 }
@@ -354,13 +410,19 @@ mod tests {
         let parsed: AppPersistence = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.timeline_style, TimelineStyle::Wave);
         assert!(!parsed.karaoke_lyrics_beta);
+        assert_eq!(parsed.startup_player_mode, PlayerViewMode::Classic);
+        assert!(parsed.compact_always_on_top);
 
         let mut cfg = AppPersistence::default();
         cfg.timeline_style = TimelineStyle::LiquidGlass;
         cfg.karaoke_lyrics_beta = true;
+        cfg.startup_player_mode = PlayerViewMode::Micro;
+        cfg.compact_always_on_top = false;
         let serialized = serde_json::to_string(&cfg).unwrap();
         let roundtrip: AppPersistence = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.timeline_style, TimelineStyle::LiquidGlass);
         assert!(roundtrip.karaoke_lyrics_beta);
+        assert_eq!(roundtrip.startup_player_mode, PlayerViewMode::Micro);
+        assert!(!roundtrip.compact_always_on_top);
     }
 }

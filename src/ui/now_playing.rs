@@ -1,26 +1,20 @@
 use crate::audio::AudioSnapshot;
 use crate::icons::{Icon, paint_icon};
-use crate::models::{LyricsData, RepeatMode, TimelineStyle, Track, format_time};
+use crate::models::{LyricsData, PlayerViewMode, Track};
 use crate::offline::OfflineStatus;
 use crate::theme::{MaterialPalette, with_alpha};
 use crate::ui::lyrics_panel::{LyricsAction, LyricsViewState, render_lyrics_canvas};
 use crate::ui::widgets::{
-    TimelineAudio, m3_chip, m3_icon_button, m3_pill_button, m3_play_fab, m3_seek_bar,
-    paint_cover_art, regular_font, semibold_font,
+    m3_chip, m3_pill_button, paint_cover_art, regular_font, semibold_font,
 };
 use egui::{
-    Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, StrokeKind,
-    TextureHandle, Ui, Vec2, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, RichText, Sense,
+    Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 
 pub enum NowPlayingAction {
     None,
-    TogglePlay,
-    Prev,
-    Next,
     Seek(f32),
-    ToggleShuffle,
-    CycleRepeat,
     ToggleFavorite(Track),
     ToggleOffline(Track),
     OpenAlbum(String),
@@ -28,10 +22,12 @@ pub enum NowPlayingAction {
     RetryPlayback,
     ReloadLyrics,
     GoExplore,
+    SetPlayerMode(PlayerViewMode),
 }
 
 /// Flagship Material Design 3 Now Playing canvas displaying HD album artwork with dynamic
-/// Material You ambient glow, full transport controls, and interactive synced lyrics side-by-side.
+/// Material You ambient glow, quick Mini/Widget switches on the cover, action badges,
+/// and interactive synced lyrics side-by-side (playback controls live exclusively in the bottom dock).
 #[allow(clippy::too_many_arguments)]
 pub fn render_now_playing(
     ui: &mut Ui,
@@ -39,10 +35,6 @@ pub fn render_now_playing(
     track: Option<&Track>,
     cover_hd: Option<&TextureHandle>,
     audio: &AudioSnapshot,
-    timeline_style: TimelineStyle,
-    scrubbing: &mut Option<f32>,
-    shuffle: bool,
-    repeat: RepeatMode,
     is_favorite: bool,
     offline_status: OfflineStatus,
     lyrics: Option<&LyricsData>,
@@ -98,21 +90,17 @@ pub fn render_now_playing(
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // LEFT COLUMN: HD Cover Art + Metadata + Flagship Controls
+            // LEFT COLUMN: HD Cover Art + Quick Compact Mode Pills + Metadata & Badges
             ui.allocate_ui_with_layout(
                 vec2(left_w, full_h),
                 Layout::top_down(Align::Center),
                 |ui| {
-                    let act = render_artwork_and_controls(
+                    let act = render_artwork_and_badges(
                         ui,
                         palette,
                         track,
                         cover_hd,
                         audio,
-                        timeline_style,
-                        scrubbing,
-                        shuffle,
-                        repeat,
                         is_favorite,
                         offline_status,
                         left_w,
@@ -165,20 +153,16 @@ pub fn render_now_playing(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    let act = render_artwork_and_controls(
+                    let act = render_artwork_and_badges(
                         ui,
                         palette,
                         track,
                         cover_hd,
                         audio,
-                        timeline_style,
-                        scrubbing,
-                        shuffle,
-                        repeat,
                         is_favorite,
                         offline_status,
                         avail.x - 20.0,
-                        520.0,
+                        460.0,
                     );
                     if !matches!(act, NowPlayingAction::None) {
                         action = act;
@@ -215,16 +199,12 @@ pub fn render_now_playing(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_artwork_and_controls(
+fn render_artwork_and_badges(
     ui: &mut Ui,
     palette: &MaterialPalette,
     track: &Track,
     cover_hd: Option<&TextureHandle>,
     audio: &AudioSnapshot,
-    timeline_style: TimelineStyle,
-    scrubbing: &mut Option<f32>,
-    shuffle: bool,
-    repeat: RepeatMode,
     is_favorite: bool,
     offline_status: OfflineStatus,
     col_w: f32,
@@ -232,33 +212,74 @@ fn render_artwork_and_controls(
 ) -> NowPlayingAction {
     let mut action = NowPlayingAction::None;
 
-    // Responsive square album cover size so artwork, metadata, chips, badge, and controls always fit cleanly
-    let art_sz = ((col_w - 48.0).min(col_h - 300.0)).clamp(180.0, 340.0);
-    let top_pad = ((col_h - art_sz - 290.0) * 0.35).clamp(6.0, 32.0);
+    // Without duplicated transport controls below, the HD cover art gets more breathing room & optical balance
+    let art_sz = ((col_w - 40.0).min(col_h - 190.0)).clamp(200.0, 385.0);
+    let content_est_h = art_sz + 175.0;
+    let top_pad = ((col_h - content_est_h) * 0.40).clamp(10.0, 56.0);
     ui.add_space(top_pad);
 
     // HD Album Cover with dynamic Material You ambient glow
     let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(art_sz), Sense::hover());
     paint_cover_art(ui, art_rect, cover_hd, palette, 24, true);
 
-    ui.add_space(18.0);
+    // Translucent floating quick-switch pills on top-right of the album cover (Mini · Widget)
+    let pill_h = 26.0;
+    let widget_w = 72.0;
+    let mini_w = 58.0;
+    let pad = 10.0;
+    let gap = 6.0;
+    let widget_rect = egui::Rect::from_min_size(
+        pos2(art_rect.right() - pad - widget_w, art_rect.top() + pad),
+        vec2(widget_w, pill_h),
+    );
+    let mini_rect = egui::Rect::from_min_size(
+        pos2(widget_rect.left() - gap - mini_w, art_rect.top() + pad),
+        vec2(mini_w, pill_h),
+    );
+
+    if paint_cover_overlay_pill(
+        ui,
+        mini_rect,
+        palette,
+        Icon::MiniPlayer,
+        "Mini",
+        "Activar Mini reproductor (Ctrl+M)",
+    )
+    .clicked()
+    {
+        action = NowPlayingAction::SetPlayerMode(PlayerViewMode::Mini);
+    }
+    if paint_cover_overlay_pill(
+        ui,
+        widget_rect,
+        palette,
+        Icon::MicroWidget,
+        "Widget",
+        "Activar Micro reproductor tipo widget (Ctrl+Shift+M)",
+    )
+    .clicked()
+    {
+        action = NowPlayingAction::SetPlayerMode(PlayerViewMode::Micro);
+    }
+
+    ui.add_space(20.0);
 
     // Song title
     ui.label(
         RichText::new(&track.title)
-            .font(semibold_font(21.0))
+            .font(semibold_font(22.0))
             .color(palette.on_surface),
     );
-    ui.add_space(3.0);
+    ui.add_space(4.0);
 
     // Artist
     ui.label(
         RichText::new(&track.artist)
-            .font(regular_font(15.0))
+            .font(regular_font(15.5))
             .color(palette.primary),
     );
 
-    ui.add_space(10.0);
+    ui.add_space(14.0);
 
     // Quick Material chips row (symmetrically centered, never squeezes into vertical wrapping)
     let fav_icon = if is_favorite {
@@ -321,7 +342,7 @@ fn render_artwork_and_controls(
     }
 
     // Row 2: Dedicated centered metadata row (Album if narrow + Offline action chip + audio codec pill)
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     let row2_id = ui.make_persistent_id("np_meta_chips_row2");
     let row2_w = ui
         .ctx()
@@ -372,10 +393,9 @@ fn render_artwork_and_controls(
         ui.ctx().request_repaint();
     }
 
-    ui.add_space(14.0);
-
     // Error banner if playback failed
     if let Some(err) = &audio.error {
+        ui.add_space(14.0);
         Frame::new()
             .fill(palette.error_container)
             .corner_radius(CornerRadius::same(14))
@@ -393,147 +413,16 @@ fn render_artwork_and_controls(
                     }
                 });
             });
-        ui.add_space(10.0);
     }
-
-    // Hero Seek Bar & Timestamps
-    let bar_w = (col_w - 28.0).clamp(220.0, 380.0);
-    ui.allocate_ui(vec2(bar_w, 46.0), |ui| {
-        let dur = audio
-            .duration_secs
-            .max(track.duration_secs.unwrap_or(0) as f32);
-        let live_audio = TimelineAudio {
-            is_playing: audio.is_playing,
-            level: audio.audio_level,
-            bass: audio.audio_bass,
-            treble: audio.audio_treble,
-            bands: &audio.audio_bands,
-        };
-        if let Some(target) = m3_seek_bar(
-            ui,
-            palette,
-            audio.position_secs,
-            dur,
-            audio.buffered_fraction,
-            scrubbing,
-            audio.has_track && !audio.is_loading,
-            timeline_style,
-            live_audio,
-        ) {
-            action = NowPlayingAction::Seek(target);
-        }
-
-        let shown_pos = scrubbing.unwrap_or(audio.position_secs);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format_time(shown_pos))
-                    .font(regular_font(11.5))
-                    .color(palette.on_surface_variant),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format_time(dur))
-                        .font(regular_font(11.5))
-                        .color(palette.on_surface_variant),
-                );
-            });
-        });
-    });
-
-    ui.add_space(8.0);
-
-    // Hero Material Design 3 Transport Controls (Shuffle · Prev · Play FAB · Next · Repeat)
-    let controls_w = 276.0;
-    ui.allocate_ui_with_layout(
-        vec2(controls_w, 60.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-
-            if m3_icon_button(
-                ui,
-                palette,
-                Icon::Shuffle,
-                40.0,
-                shuffle,
-                false,
-                "Modo aleatorio",
-            )
-            .clicked()
-            {
-                action = NowPlayingAction::ToggleShuffle;
-            }
-
-            if m3_icon_button(
-                ui,
-                palette,
-                Icon::SkipPrevious,
-                44.0,
-                false,
-                true,
-                "Canción anterior",
-            )
-            .clicked()
-            {
-                action = NowPlayingAction::Prev;
-            }
-
-            if m3_play_fab(
-                ui,
-                palette,
-                58.0,
-                audio.is_playing,
-                audio.is_loading,
-                audio.has_track,
-            )
-            .clicked()
-            {
-                action = NowPlayingAction::TogglePlay;
-            }
-
-            if m3_icon_button(
-                ui,
-                palette,
-                Icon::SkipNext,
-                44.0,
-                false,
-                true,
-                "Siguiente canción",
-            )
-            .clicked()
-            {
-                action = NowPlayingAction::Next;
-            }
-
-            let rep_icon = if repeat == RepeatMode::One {
-                Icon::RepeatOne
-            } else {
-                Icon::Repeat
-            };
-            if m3_icon_button(
-                ui,
-                palette,
-                rep_icon,
-                40.0,
-                repeat != RepeatMode::Off,
-                false,
-                repeat.label(),
-            )
-            .clicked()
-            {
-                action = NowPlayingAction::CycleRepeat;
-            }
-        },
-    );
 
     // Subtle status pill when buffering
     if audio.is_loading {
-        ui.add_space(6.0);
+        ui.add_space(12.0);
         Frame::new()
             .fill(palette.surface_container_high)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, palette.outline_variant))
-            .inner_margin(Margin::symmetric(12, 4))
+            .inner_margin(Margin::symmetric(12, 5))
             .show(ui, |ui| {
                 ui.label(
                     RichText::new("Conectando flujo de audio de YouTube Music…")
@@ -544,6 +433,59 @@ fn render_artwork_and_controls(
     }
 
     action
+}
+
+/// Sleek frosted dark Material 3 overlay button placed on the album artwork corner to switch modes.
+fn paint_cover_overlay_pill(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    palette: &MaterialPalette,
+    icon: Icon,
+    label: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("cover_overlay_pill", label));
+    let resp = ui.interact(rect, id, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let bg = if resp.hovered() {
+        with_alpha(palette.primary_container, 230)
+    } else {
+        Color32::from_black_alpha(158)
+    };
+    let fg = if resp.hovered() {
+        palette.on_primary_container
+    } else {
+        Color32::from_rgba_unmultiplied(245, 243, 236, 240)
+    };
+    let border = if resp.hovered() {
+        with_alpha(palette.primary, 180)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+    };
+
+    let painter = ui.painter();
+    let cr = CornerRadius::same(13);
+    painter.rect_filled(rect, cr, bg);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
+
+    let icon_rect = egui::Rect::from_center_size(
+        pos2(rect.left() + 14.0, rect.center().y),
+        Vec2::splat(13.0),
+    );
+    paint_icon(painter, icon_rect, icon, fg);
+
+    painter.text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        semibold_font(11.5),
+        fg,
+    );
+
+    resp.on_hover_text(tooltip)
 }
 
 /// Atomic single-line Material 3 tonal pill displaying audio codec & bitrate (e.g. `AAC · 131 kbps`).

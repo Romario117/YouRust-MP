@@ -1,4 +1,4 @@
-use egui::{Color32, FontFamily, FontId, Painter, Rect, pos2};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -38,56 +38,66 @@ pub enum Icon {
     Folder,
     Download,
     OfflinePin,
+    MiniPlayer,
+    MicroWidget,
+    ExpandFull,
+    Pin,
 }
 
 impl Icon {
     /// Returns the official Google Material Symbols Rounded Unicode codepoint and whether
     /// to render it with the filled (`FILL=1`) or outlined (`FILL=0`) static font.
-    pub const fn glyph(self) -> (char, bool) {
+    /// Returns `None` for compact window-chrome icons rendered via crisp Material Rounded vectors.
+    pub const fn glyph(self) -> Option<(char, bool)> {
         match self {
-            Icon::Play => ('\u{e037}', true),          // play_arrow (filled)
-            Icon::Pause => ('\u{e034}', true),         // pause (filled)
-            Icon::SkipNext => ('\u{e044}', true),      // skip_next (filled)
-            Icon::SkipPrevious => ('\u{e045}', true),  // skip_previous (filled)
-            Icon::Shuffle => ('\u{e043}', false),      // shuffle
-            Icon::Repeat => ('\u{e040}', false),       // repeat
-            Icon::RepeatOne => ('\u{e041}', false),    // repeat_one
-            Icon::VolumeHigh => ('\u{e050}', true),    // volume_up (filled)
-            Icon::VolumeLow => ('\u{e04d}', true),     // volume_down (filled)
-            Icon::VolumeMute => ('\u{e04f}', true),    // volume_off (filled)
-            Icon::Search => ('\u{e8b6}', false),       // search
-            Icon::Close => ('\u{e5cd}', false),        // close
-            Icon::NowPlaying => ('\u{e1c4}', false),   // play_circle
-            Icon::Explore => ('\u{e87a}', false),      // explore
-            Icon::HeartFilled => ('\u{e87d}', true),   // favorite (filled)
-            Icon::HeartOutline => ('\u{e87d}', false), // favorite (outlined)
-            Icon::Queue => ('\u{e03d}', false),        // queue_music
-            Icon::Lyrics => ('\u{ec0b}', false),       // lyrics
-            Icon::Album => ('\u{e019}', false),        // album
-            Icon::Radio => ('\u{f048}', false),        // podcasts
-            Icon::AddToQueue => ('\u{e03b}', false),   // playlist_add
-            Icon::Trash => ('\u{e872}', false),        // delete
-            Icon::Sun => ('\u{e518}', false),          // light_mode
-            Icon::Moon => ('\u{e51c}', false),         // dark_mode
-            Icon::Palette => ('\u{e40a}', false),      // palette
-            Icon::Back => ('\u{e5c4}', false),         // arrow_back
-            Icon::MusicNote => ('\u{e405}', true),     // music_note
-            Icon::Refresh => ('\u{e5d5}', false),      // refresh
-            Icon::Settings => ('\u{e8b8}', false),     // settings
-            Icon::Account => ('\u{e853}', false),      // account_circle
-            Icon::Discord => ('\u{ea28}', true),       // sports_esports (filled)
-            Icon::Playlist => ('\u{e030}', false),     // library_music
-            Icon::Check => ('\u{e5ca}', false),        // check
-            Icon::Folder => ('\u{e2c8}', false),       // folder_open
-            Icon::Download => ('\u{f090}', false),     // download
-            Icon::OfflinePin => ('\u{e90a}', true),    // offline_pin (filled)
+            Icon::Play => Some(('\u{e037}', true)),          // play_arrow (filled)
+            Icon::Pause => Some(('\u{e034}', true)),         // pause (filled)
+            Icon::SkipNext => Some(('\u{e044}', true)),      // skip_next (filled)
+            Icon::SkipPrevious => Some(('\u{e045}', true)),  // skip_previous (filled)
+            Icon::Shuffle => Some(('\u{e043}', false)),      // shuffle
+            Icon::Repeat => Some(('\u{e040}', false)),       // repeat
+            Icon::RepeatOne => Some(('\u{e041}', false)),    // repeat_one
+            Icon::VolumeHigh => Some(('\u{e050}', true)),    // volume_up (filled)
+            Icon::VolumeLow => Some(('\u{e04d}', true)),     // volume_down (filled)
+            Icon::VolumeMute => Some(('\u{e04f}', true)),    // volume_off (filled)
+            Icon::Search => Some(('\u{e8b6}', false)),       // search
+            Icon::Close => Some(('\u{e5cd}', false)),        // close
+            Icon::NowPlaying => Some(('\u{e1c4}', false)),   // play_circle
+            Icon::Explore => Some(('\u{e87a}', false)),      // explore
+            Icon::HeartFilled => Some(('\u{e87d}', true)),   // favorite (filled)
+            Icon::HeartOutline => Some(('\u{e87d}', false)), // favorite (outlined)
+            Icon::Queue => Some(('\u{e03d}', false)),        // queue_music
+            Icon::Lyrics => Some(('\u{ec0b}', false)),       // lyrics
+            Icon::Album => Some(('\u{e019}', false)),        // album
+            Icon::Radio => Some(('\u{f048}', false)),        // podcasts
+            Icon::AddToQueue => Some(('\u{e03b}', false)),   // playlist_add
+            Icon::Trash => Some(('\u{e872}', false)),        // delete
+            Icon::Sun => Some(('\u{e518}', false)),          // light_mode
+            Icon::Moon => Some(('\u{e51c}', false)),         // dark_mode
+            Icon::Palette => Some(('\u{e40a}', false)),      // palette
+            Icon::Back => Some(('\u{e5c4}', false)),         // arrow_back
+            Icon::MusicNote => Some(('\u{e405}', true)),     // music_note
+            Icon::Refresh => Some(('\u{e5d5}', false)),      // refresh
+            Icon::Settings => Some(('\u{e8b8}', false)),     // settings
+            Icon::Account => Some(('\u{e853}', false)),      // account_circle
+            Icon::Discord => Some(('\u{ea28}', true)),       // sports_esports (filled)
+            Icon::Playlist => Some(('\u{e030}', false)),     // library_music
+            Icon::Check => Some(('\u{e5ca}', false)),        // check
+            Icon::Folder => Some(('\u{e2c8}', false)),       // folder_open
+            Icon::Download => Some(('\u{f090}', false)),     // download
+            Icon::OfflinePin => Some(('\u{e90a}', true)),    // offline_pin (filled)
+            Icon::MiniPlayer | Icon::MicroWidget | Icon::ExpandFull | Icon::Pin => None,
         }
     }
 }
 
-/// Renders an official Google Material Symbols Rounded glyph centered optically inside `rect`.
+/// Renders an official Google Material Symbols Rounded glyph (or crisp vector chrome icon)
+/// centered optically inside `rect`.
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let (ch, filled) = icon.glyph();
+    let Some((ch, filled)) = icon.glyph() else {
+        paint_vector_icon(painter, rect, icon, color);
+        return;
+    };
     let family = if filled {
         FontFamily::Name("material_rounded_filled".into())
     } else {
@@ -119,6 +129,92 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     };
 
     painter.galley(pos, galley, color);
+}
+
+/// Material Rounded vector glyphs for compact window-mode controls (zero font-atlas cost).
+fn paint_vector_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let s = rect.width().min(rect.height()).max(12.0);
+    let c = rect.center();
+    let sw = (s * 0.105).clamp(1.3, 2.2);
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        Icon::MiniPlayer => {
+            // picture_in_picture_alt: outer rounded window + filled bottom-right inset card
+            let outer = Rect::from_center_size(c, vec2(s * 0.88, s * 0.68));
+            let r_out = (s * 0.14).round().clamp(2.0, 4.0) as u8;
+            painter.rect_stroke(outer, CornerRadius::same(r_out), stroke, StrokeKind::Inside);
+
+            let inset = Rect::from_min_max(
+                pos2(outer.center().x + s * 0.02, outer.center().y - s * 0.02),
+                pos2(outer.right() - s * 0.13, outer.bottom() - s * 0.13),
+            );
+            painter.rect_filled(inset, CornerRadius::same(2), color);
+        }
+        Icon::MicroWidget => {
+            // Compact horizontal widget pill with miniature artwork square + two track bars
+            let outer = Rect::from_center_size(c, vec2(s * 0.90, s * 0.56));
+            let r_out = (s * 0.16).round().clamp(2.0, 5.0) as u8;
+            painter.rect_stroke(outer, CornerRadius::same(r_out), stroke, StrokeKind::Inside);
+
+            let art = Rect::from_min_size(
+                pos2(outer.left() + s * 0.13, outer.center().y - s * 0.13),
+                vec2(s * 0.26, s * 0.26),
+            );
+            painter.rect_filled(art, CornerRadius::same(2), color);
+
+            let lx = art.right() + s * 0.10;
+            let rx = outer.right() - s * 0.13;
+            painter.line_segment(
+                [pos2(lx, outer.center().y - s * 0.07), pos2(rx, outer.center().y - s * 0.07)],
+                Stroke::new(sw * 0.95, color),
+            );
+            painter.line_segment(
+                [pos2(lx, outer.center().y + s * 0.08), pos2(lx + (rx - lx) * 0.68, outer.center().y + s * 0.08)],
+                Stroke::new(sw * 0.95, color),
+            );
+        }
+        Icon::ExpandFull => {
+            // open_in_full: two diagonal opposing corner arrows
+            let d = s * 0.34;
+            let tr = pos2(c.x + d, c.y - d);
+            let bl = pos2(c.x - d, c.y + d);
+            let arm = s * 0.25;
+            // Top-right corner & shaft
+            painter.line_segment([pos2(tr.x - arm, tr.y), tr], stroke);
+            painter.line_segment([tr, pos2(tr.x, tr.y + arm)], stroke);
+            painter.line_segment([tr, pos2(c.x + s * 0.06, c.y - s * 0.06)], stroke);
+            // Bottom-left corner & shaft
+            painter.line_segment([pos2(bl.x + arm, bl.y), bl], stroke);
+            painter.line_segment([bl, pos2(bl.x, bl.y - arm)], stroke);
+            painter.line_segment([bl, pos2(c.x - s * 0.06, c.y + s * 0.06)], stroke);
+        }
+        Icon::Pin => {
+            // Material push_pin silhouette (upright tack: top cap, body, flange, needle)
+            let top_y = c.y - s * 0.36;
+            let mid_y = c.y + s * 0.06;
+            let bot_y = c.y + s * 0.40;
+            // Top bar
+            painter.line_segment(
+                [pos2(c.x - s * 0.20, top_y), pos2(c.x + s * 0.20, top_y)],
+                Stroke::new(sw * 1.15, color),
+            );
+            // Pin body trapezoid-like fill
+            let body = Rect::from_min_max(
+                pos2(c.x - s * 0.14, top_y + sw * 0.3),
+                pos2(c.x + s * 0.14, mid_y),
+            );
+            painter.rect_filled(body, CornerRadius::same(2), color);
+            // Wide base flange
+            painter.line_segment(
+                [pos2(c.x - s * 0.28, mid_y), pos2(c.x + s * 0.28, mid_y)],
+                Stroke::new(sw * 1.25, color),
+            );
+            // Needle
+            painter.line_segment([pos2(c.x, mid_y), pos2(c.x, bot_y)], stroke);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +301,7 @@ mod tests {
         ];
 
         for icon in all_icons {
-            let (ch, filled) = icon.glyph();
+            let (ch, filled) = icon.glyph().expect("Font icon should have glyph");
             let ttf = if filled {
                 MATERIAL_SYMBOLS_ROUNDED_FILLED
             } else {
@@ -265,7 +361,7 @@ mod tests {
                 Icon::Download,
                 Icon::OfflinePin,
             ] {
-                let (ch, filled) = icon.glyph();
+                let (ch, filled) = icon.glyph().expect("Font icon should have glyph");
                 let family = if filled {
                     FontFamily::Name("material_rounded_filled".into())
                 } else {
