@@ -2,6 +2,9 @@
 
 Reproductor de música nativo de escritorio para **Windows 10/11** escrito **100% en Rust** con interfaz **Material Design 3 (Material You)**, compatible con **YouTube Music** sin navegador web y sin dependencias externas (`yt-dlp`, `ffmpeg` ni Electron).
 
+<img width="1281" height="848" alt="image" src="https://github.com/user-attachments/assets/503716e9-2fb1-4878-86b2-b15cae8c7d3c" />
+
+
 > **¿Solo quieres instalarlo y escuchar música?**  
 > 👉 **[Descargar la última versión para Windows (`yourust-mp.exe` / `.zip`) desde Releases](../../releases/latest)**  
 > *(No uses el botón verde «Code → Download ZIP», ese descarga el código fuente).*
