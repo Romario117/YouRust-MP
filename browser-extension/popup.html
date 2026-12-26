@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YouTube Music Desktop — Conector</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="card">
+    <header class="header">
+      <img src="icons/icon48.png" alt="YTM" class="logo" />
+      <div class="title-block">
+        <h1>YouTube Music Desktop</h1>
+        <p class="subtitle">Sincronización local de sesión (127.0.0.1)</p>
+      </div>
+    </header>
+
+    <section class="status-list">
+      <div class="status-row" id="yt-status-row">
+        <span class="dot" id="yt-dot"></span>
+        <div class="status-text">
+          <div class="status-label">Sesión en YouTube Music</div>
+          <div class="status-detail" id="yt-detail">Comprobando cookies…</div>
+        </div>
+      </div>
+
+      <div class="status-row" id="app-status-row">
+        <span class="dot" id="app-dot"></span>
+        <div class="status-text">
+          <div class="status-label">App de escritorio</div>
+          <div class="status-detail" id="app-detail">Buscando conexión local…</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="message hidden" id="message-box"></div>
+
+    <div class="actions">
+      <button id="connect-btn" class="btn btn-primary" disabled>
+        Conectar sesión en 1 clic
+      </button>
+      <div class="secondary-row">
+        <button id="open-ytm-btn" class="btn btn-tonal">
+          Abrir YouTube Music
+        </button>
+        <button id="refresh-btn" class="btn btn-outline" title="Volver a comprobar">
+          Reintentar
+        </button>
+      </div>
+    </div>
+
+    <footer class="footer">
+      Tus cookies nunca salen de tu equipo: solo se envían a <code>127.0.0.1</code> cuando la app está esperando conexión.
+    </footer>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

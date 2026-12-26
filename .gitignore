@@ -1,0 +1,33 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local session, cookies, cache, offline audio & error reports (never commit!)
+rustypipe_cache.json
+rustypipe_reports/
+library.json
+offline/
+offline_index.json
+cookies.txt
+*cookies*.txt
+*.m4a
+*.webm
+*.part
+
+# Release / distribution bundles (upload these to GitHub Releases instead)
+/dist/
+*.zip
+*.exe
+*.msi
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+*.log

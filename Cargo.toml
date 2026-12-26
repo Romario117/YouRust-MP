@@ -1,0 +1,26 @@
+[package]
+name = "ytmusic-material"
+version = "0.1.0"
+edition = "2024"
+description = "Reproductor de escritorio de YouTube Music en Rust con interfaz Material Design 3"
+
+[dependencies]
+eframe = { version = "0.38.1", features = ["persistence"] }
+egui = "0.38.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp4", "mp3", "vorbis", "wav", "flac"] }
+rustypipe = { version = "0.11.4", default-features = false, features = ["native-tls", "userdata"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6.0.0"
+urlencoding = "2.1"
+rand = "0.9"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
