@@ -139,6 +139,8 @@ pub struct YtmApp {
 
     playlist_detail: Option<PlaylistDetail>,
     playlist_loading: bool,
+    playlist_error: Option<String>,
+    playlist_target_id: Option<String>,
     library_filter: String,
     playlist_filter: String,
 
@@ -238,6 +240,8 @@ impl YtmApp {
             album_loading: false,
             playlist_detail: None,
             playlist_loading: false,
+            playlist_error: None,
+            playlist_target_id: None,
             library_filter: String::new(),
             playlist_filter: String::new(),
             bridge: CookieBridge::new(),
@@ -353,7 +357,15 @@ impl YtmApp {
         self.nav_tab = NavTab::Library;
         self.playlist_loading = true;
         self.playlist_detail = None;
+        self.playlist_error = None;
+        self.playlist_target_id = Some(playlist_id.clone());
         self.playlist_filter.clear();
+        let summary_hint = self.account_library.as_ref().and_then(|lib| {
+            lib.playlists
+                .iter()
+                .find(|p| p.id == playlist_id)
+                .cloned()
+        });
         let ytm = self.ytm.clone();
         let tx = self.event_tx.clone();
         let tx_prog = tx.clone();
@@ -361,7 +373,7 @@ impl YtmApp {
         let authed = self.yt_logged_in;
         self.rt.spawn(async move {
             let res = ytm
-                .playlist_detail_progressive(playlist_id, authed, move |partial| {
+                .playlist_detail_progressive(playlist_id, summary_hint, authed, move |partial| {
                     let _ = tx_prog.send(AppEvent::PlaylistProgress(partial));
                     ctx_prog.request_repaint();
                 })
@@ -1011,6 +1023,7 @@ impl YtmApp {
                     self.playlist_loading = false;
                     match res {
                         Ok(detail) => {
+                            self.playlist_error = None;
                             self.request_image(&detail.summary.cover_url, false, ctx);
                             if self.playlist_detail.is_none() {
                                 self.prefetch_track_covers(&detail.tracks, ctx);
@@ -1018,6 +1031,7 @@ impl YtmApp {
                             self.playlist_detail = Some(detail);
                         }
                         Err(e) => {
+                            self.playlist_error = Some(format!("No se pudo cargar la playlist: {e}"));
                             self.show_toast(format!("Error al cargar playlist: {e}"));
                         }
                     }
@@ -2276,6 +2290,7 @@ impl eframe::App for YtmApp {
                             self.account_library_loading,
                             self.playlist_detail.as_ref(),
                             self.playlist_loading,
+                            self.playlist_error.as_deref(),
                             &mut self.library_filter,
                             &mut self.playlist_filter,
                             &offline_tracks,
@@ -2334,8 +2349,15 @@ impl eframe::App for YtmApp {
                             LibraryAction::OpenPlaylist(pid) => {
                                 self.open_playlist(pid, ctx.clone());
                             }
+                            LibraryAction::RetryPlaylist => {
+                                if let Some(pid) = self.playlist_target_id.clone() {
+                                    self.open_playlist(pid, ctx.clone());
+                                }
+                            }
                             LibraryAction::ClosePlaylist => {
                                 self.playlist_detail = None;
+                                self.playlist_error = None;
+                                self.playlist_target_id = None;
                             }
                             LibraryAction::OpenAlbum(aid) => {
                                 self.open_album(aid, ctx.clone());

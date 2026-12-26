@@ -4,10 +4,12 @@ use crate::models::{
 };
 use anyhow::{Context, Result, anyhow};
 use rustypipe::client::{ClientType, RustyPipe};
-use rustypipe::model::{AlbumItem, AudioCodec, MusicPlaylistItem, Thumbnail, TrackItem};
-use serde_json::json;
+use rustypipe::model::{AlbumItem, AudioCodec, MusicPlaylistItem, Thumbnail, TrackItem, VideoItem};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
@@ -295,17 +297,139 @@ impl YtmService {
         .await
     }
 
-    /// Progressively loads ALL tracks in a YouTube Music playlist (paginating past the 100-item page limit).
+    /// Progressively loads ALL tracks in a YouTube Music playlist (paginating past the 100-item limit).
+    /// Uses a 4-tier strategy so personal editable playlists, private playlists, unlisted playlists,
+    /// and curated YouTube Music playlists all open reliably:
+    ///   1. RustyPipe `music_playlist` (authenticated when logged in)
+    ///   2. RustyPipe `music_playlist` (unauthenticated — avoids `musicEditablePlaylistDetailHeaderRenderer` on public/unlisted user playlists)
+    ///   3. Direct authenticated YouTube Music `WEB_REMIX` InnerTube browse + continuation JSON parser (handles editable/private YTM playlists)
+    ///   4. RustyPipe Desktop `playlist` (authenticated fallback)
     pub async fn playlist_detail_progressive<F>(
         &self,
         playlist_id: String,
+        summary_hint: Option<PlaylistSummary>,
         authenticated: bool,
         on_progress: F,
     ) -> Result<PlaylistDetail>
     where
         F: Fn(PlaylistDetail) + Send + Sync + 'static,
     {
+        let clean_id = playlist_id
+            .strip_prefix("VL")
+            .unwrap_or(&playlist_id)
+            .to_string();
         let on_progress = Arc::new(on_progress);
+
+        // Tier 1 & Tier 2: RustyPipe YouTube Music playlist (authenticated -> unauthenticated fallback)
+        let rp_music_res = {
+            let clean = clean_id.clone();
+            let hint = summary_hint.clone();
+            let cb = Arc::clone(&on_progress);
+            self.safe_rp(move |rp| async move {
+                let first_try = if clean == "LM" && authenticated {
+                    rp.query().music_liked_tracks().await
+                } else if authenticated {
+                    rp.query().authenticated().music_playlist(&clean).await
+                } else {
+                    rp.query().music_playlist(&clean).await
+                };
+
+                let (mut pl, used_auth) = match first_try {
+                    Ok(pl) => (pl, authenticated),
+                    Err(err1) if authenticated && clean != "LM" => {
+                        // Tier 2: Unauthenticated YTM music_playlist avoids editable header mismatch on public/unlisted playlists
+                        match rp.query().music_playlist(&clean).await {
+                            Ok(pl) => (pl, false),
+                            Err(_) => return Err(anyhow!("music_playlist: {err1}")),
+                        }
+                    }
+                    Err(err1) => return Err(anyhow!("music_playlist: {err1}")),
+                };
+
+                let query = if used_auth {
+                    rp.query().authenticated()
+                } else {
+                    rp.query()
+                };
+
+                let cover_hd = {
+                    let c = best_cover_url(&pl.thumbnail, 600);
+                    if !c.is_empty() {
+                        c
+                    } else {
+                        hint.as_ref().map(|h| h.cover_url.clone()).unwrap_or_default()
+                    }
+                };
+                let author = pl
+                    .channel
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .or_else(|| hint.as_ref().map(|h| h.author.clone()))
+                    .unwrap_or_else(|| "YouTube Music".to_string());
+                let title = if !pl.name.trim().is_empty() {
+                    pl.name
+                } else {
+                    hint.as_ref()
+                        .map(|h| h.title.clone())
+                        .unwrap_or_else(|| "Playlist".to_string())
+                };
+
+                let summary = PlaylistSummary {
+                    id: pl.id,
+                    title,
+                    author,
+                    track_count: pl.track_count,
+                    cover_url: cover_hd,
+                };
+
+                let make_detail = |items: &[TrackItem]| PlaylistDetail {
+                    summary: summary.clone(),
+                    tracks: items.iter().cloned().map(track_from_item).collect(),
+                };
+
+                cb(make_detail(&pl.tracks.items));
+
+                pl.tracks.authenticated = used_auth;
+                let mut seen_tokens = HashSet::new();
+                for _ in 0..60 {
+                    let Some(tok) = pl.tracks.ctoken.clone() else {
+                        break;
+                    };
+                    if !seen_tokens.insert(tok) || pl.tracks.items.len() >= 5_000 {
+                        break;
+                    }
+                    let prev_len = pl.tracks.items.len();
+                    match pl.tracks.extend(&query).await {
+                        Ok(true) if pl.tracks.items.len() > prev_len => {
+                            cb(make_detail(&pl.tracks.items));
+                        }
+                        _ => break,
+                    }
+                }
+
+                Ok(make_detail(&pl.tracks.items))
+            })
+            .await
+        };
+
+        if let Ok(detail) = rp_music_res {
+            return Ok(detail);
+        }
+
+        // Tier 3: Direct authenticated YouTube Music WEB_REMIX InnerTube JSON browse
+        // (Handles `musicEditablePlaylistDetailHeaderRenderer` on user-owned & private YTM playlists!)
+        let tier3_err = match self
+            .fetch_playlist_web_remix_direct(&clean_id, summary_hint.clone(), authenticated, &on_progress)
+            .await
+        {
+            Ok(detail) => return Ok(detail),
+            Err(e) => e,
+        };
+
+        // Tier 4: RustyPipe Desktop YouTube `playlist()` fallback
+        let clean_t4 = clean_id.clone();
+        let hint_t4 = summary_hint.clone();
+        let cb_t4 = Arc::clone(&on_progress);
         self.safe_rp(move |rp| async move {
             let query = if authenticated {
                 rp.query().authenticated()
@@ -313,53 +437,233 @@ impl YtmService {
                 rp.query()
             };
             let mut pl = query
-                .music_playlist(&playlist_id)
+                .playlist(&clean_t4)
                 .await
-                .context("No se pudo cargar la playlist")?;
+                .map_err(|e| anyhow!("No se pudo cargar la playlist ({tier3_err}; {e})"))?;
 
-            let cover_hd = best_cover_url(&pl.thumbnail, 600);
+            let cover_hd = {
+                let c = best_cover_url(&pl.thumbnail, 600);
+                if !c.is_empty() {
+                    c
+                } else {
+                    hint_t4
+                        .as_ref()
+                        .map(|h| h.cover_url.clone())
+                        .unwrap_or_default()
+                }
+            };
             let author = pl
                 .channel
                 .as_ref()
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| "YouTube Music".to_string());
+                .or_else(|| hint_t4.as_ref().map(|h| h.author.clone()))
+                .unwrap_or_else(|| "Tu biblioteca".to_string());
+            let title = if !pl.name.trim().is_empty() {
+                pl.name
+            } else {
+                hint_t4
+                    .as_ref()
+                    .map(|h| h.title.clone())
+                    .unwrap_or_else(|| "Playlist".to_string())
+            };
 
             let summary = PlaylistSummary {
                 id: pl.id,
-                title: pl.name,
+                title,
                 author,
-                track_count: pl.track_count,
+                track_count: Some(pl.video_count),
                 cover_url: cover_hd,
             };
 
-            let make_detail = |items: &[TrackItem]| PlaylistDetail {
+            let make_detail = |items: &[VideoItem]| PlaylistDetail {
                 summary: summary.clone(),
-                tracks: items.iter().cloned().map(track_from_item).collect(),
+                tracks: items.iter().cloned().map(track_from_video_item).collect(),
             };
 
-            on_progress(make_detail(&pl.tracks.items));
+            cb_t4(make_detail(&pl.videos.items));
 
-            pl.tracks.authenticated = authenticated;
+            pl.videos.authenticated = authenticated;
             let mut seen_tokens = HashSet::new();
             for _ in 0..60 {
-                let Some(tok) = pl.tracks.ctoken.clone() else {
+                let Some(tok) = pl.videos.ctoken.clone() else {
                     break;
                 };
-                if !seen_tokens.insert(tok) || pl.tracks.items.len() >= 5_000 {
+                if !seen_tokens.insert(tok) || pl.videos.items.len() >= 5_000 {
                     break;
                 }
-                let prev_len = pl.tracks.items.len();
-                match pl.tracks.extend(&query).await {
-                    Ok(true) if pl.tracks.items.len() > prev_len => {
-                        on_progress(make_detail(&pl.tracks.items));
+                let prev_len = pl.videos.items.len();
+                match pl.videos.extend(&query).await {
+                    Ok(true) if pl.videos.items.len() > prev_len => {
+                        cb_t4(make_detail(&pl.videos.items));
                     }
                     _ => break,
                 }
             }
 
-            Ok(make_detail(&pl.tracks.items))
+            Ok(make_detail(&pl.videos.items))
         })
         .await
+    }
+
+    /// Direct YouTube Music `WEB_REMIX` InnerTube browse + continuation fetcher that works
+    /// regardless of header renderer type (`musicEditablePlaylistDetailHeaderRenderer`, etc.).
+    async fn fetch_playlist_web_remix_direct<F>(
+        &self,
+        clean_id: &str,
+        summary_hint: Option<PlaylistSummary>,
+        authenticated: bool,
+        on_progress: &Arc<F>,
+    ) -> Result<PlaylistDetail>
+    where
+        F: Fn(PlaylistDetail) + Send + Sync + 'static,
+    {
+        let auth = if authenticated {
+            load_saved_auth_cookie()
+        } else {
+            None
+        };
+        let visitor_data = self.get_visitor_data().await;
+        let browse_id = format!("VL{clean_id}");
+
+        let first_body = json!({
+            "browseId": browse_id,
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20260101.01.00",
+                    "hl": "es",
+                    "gl": "US",
+                    "visitorData": visitor_data,
+                }
+            }
+        });
+
+        let first_json = self
+            .post_ytm_browse("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false", &first_body, auth.as_ref())
+            .await?;
+
+        let (parsed_title, parsed_author, parsed_cover) = extract_ytm_playlist_header(&first_json);
+        let title = parsed_title
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| summary_hint.as_ref().map(|h| h.title.clone()))
+            .unwrap_or_else(|| "Playlist".to_string());
+        let author = parsed_author
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| summary_hint.as_ref().map(|h| h.author.clone()))
+            .unwrap_or_else(|| "Tu biblioteca".to_string());
+        let cover_url = parsed_cover
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| summary_hint.as_ref().map(|h| h.cover_url.clone()))
+            .unwrap_or_default();
+
+        let mut tracks = Vec::new();
+        let mut seen_ids = HashSet::new();
+        collect_ytm_responsive_tracks(&first_json, &mut tracks, &mut seen_ids);
+        let mut next_token = find_ytm_continuation_token(&first_json);
+
+        // If the page returned zero tracks AND no header, consider this tier failed so Tier 4 can try
+        if tracks.is_empty() && summary_hint.is_none() && next_token.is_none() {
+            return Err(anyhow!("La respuesta de YouTube Music no contenía canciones"));
+        }
+
+        let summary = PlaylistSummary {
+            id: clean_id.to_string(),
+            title,
+            author,
+            track_count: summary_hint.as_ref().and_then(|h| h.track_count),
+            cover_url,
+        };
+
+        let make_detail = |items: &[Track]| PlaylistDetail {
+            summary: PlaylistSummary {
+                track_count: Some(items.len() as u64).max(summary.track_count),
+                ..summary.clone()
+            },
+            tracks: items.to_vec(),
+        };
+
+        on_progress(make_detail(&tracks));
+
+        let mut seen_tokens = HashSet::new();
+        for _ in 0..60 {
+            let Some(tok) = next_token.take() else {
+                break;
+            };
+            if !seen_tokens.insert(tok.clone()) || tracks.len() >= 5_000 {
+                break;
+            }
+            let cont_url = format!(
+                "https://music.youtube.com/youtubei/v1/browse?ctoken={}&continuation={}&type=next&prettyPrint=false",
+                urlencoding::encode(&tok),
+                urlencoding::encode(&tok)
+            );
+            let cont_body = json!({
+                "continuation": tok,
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20260101.01.00",
+                        "hl": "es",
+                        "gl": "US",
+                        "visitorData": visitor_data,
+                    }
+                }
+            });
+            let Ok(page_json) = self
+                .post_ytm_browse(&cont_url, &cont_body, auth.as_ref())
+                .await
+            else {
+                break;
+            };
+            let prev_len = tracks.len();
+            collect_ytm_responsive_tracks(&page_json, &mut tracks, &mut seen_ids);
+            next_token = find_ytm_continuation_token(&page_json);
+            if tracks.len() > prev_len {
+                on_progress(make_detail(&tracks));
+            } else {
+                break;
+            }
+        }
+
+        Ok(make_detail(&tracks))
+    }
+
+    async fn post_ytm_browse(
+        &self,
+        url: &str,
+        body: &Value,
+        auth: Option<&SavedAuthCookie>,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .post(url)
+            .header("User-Agent", DESKTOP_UA)
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-Origin", "https://music.youtube.com")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", "1.20260101.01.00")
+            .json(body)
+            .timeout(std::time::Duration::from_secs(12));
+
+        if let Some(a) = auth {
+            req = req.header("Cookie", &a.cookie);
+            if let Some(hdr) = compute_sapisidhash(&a.cookie, "https://music.youtube.com") {
+                req = req.header("Authorization", hdr);
+            }
+            if let Some(idx) = &a.session_index {
+                req = req.header("X-Goog-AuthUser", idx);
+            }
+            if let Some(page_id) = &a.channel_syncid {
+                req = req.header("X-Goog-PageId", page_id);
+            }
+        }
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("YouTube Music respondió HTTP {}", resp.status()));
+        }
+        Ok(resp.json::<Value>().await?)
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -786,6 +1090,401 @@ impl YtmService {
     }
 }
 
+fn track_from_video_item(item: VideoItem) -> Track {
+    let cover_hd = best_cover_url(&item.thumbnail, 800);
+    let cover_thumb = best_cover_url(&item.thumbnail, 226);
+    let fallback_hd = if cover_hd.is_empty() {
+        format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", item.id)
+    } else {
+        cover_hd
+    };
+    let fallback_thumb = if cover_thumb.is_empty() {
+        fallback_hd.clone()
+    } else {
+        cover_thumb
+    };
+    let raw_artist = item
+        .channel
+        .map(|c| c.name)
+        .unwrap_or_else(|| "Artista desconocido".to_string());
+    let artist = raw_artist
+        .strip_suffix(" - Topic")
+        .unwrap_or(&raw_artist)
+        .trim()
+        .to_string();
+
+    Track {
+        id: item.id,
+        title: item.name,
+        artist,
+        album: None,
+        album_id: None,
+        duration_secs: item.duration,
+        cover_url_hd: fallback_hd,
+        cover_url_thumb: fallback_thumb,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SavedCacheFile {
+    auth_cookie: Option<SavedAuthCookie>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SavedAuthCookie {
+    cookie: String,
+    #[serde(default, alias = "account_syncid")]
+    channel_syncid: Option<String>,
+    #[serde(default)]
+    session_index: Option<String>,
+}
+
+fn load_saved_auth_cookie() -> Option<SavedAuthCookie> {
+    let path = AppPersistence::data_dir()?.join("rustypipe_cache.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: SavedCacheFile = serde_json::from_str(&raw).ok()?;
+    parsed.auth_cookie
+}
+
+fn compute_sapisidhash(cookie: &str, origin: &str) -> Option<String> {
+    let sapisid = cookie.split(';').find_map(|part| {
+        let p = part.trim();
+        p.strip_prefix("SAPISID=")
+            .or_else(|| p.strip_prefix("__Secure-3PAPISID="))
+    })?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let msg = format!("{now} {sapisid} {origin}");
+    let digest = sha1_hex(msg.as_bytes());
+    Some(format!("SAPISIDHASH {now}_{digest}"))
+}
+
+/// Pure-Rust SHA-1 (FIPS 180-4) used exclusively to compute Google InnerTube `SAPISIDHASH` headers.
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+fn runs_to_string(v: &Value) -> String {
+    v.get("runs")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                .collect::<String>()
+        })
+        .or_else(|| v.get("simpleText").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn parse_duration_text(s: &str) -> Option<u32> {
+    let parts: Vec<u32> = s
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [m, s] => Some(m * 60 + s),
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => None,
+    }
+}
+
+fn extract_best_json_thumb(v: &Value, target_size: u32) -> String {
+    let Some(arr) = v
+        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| v.pointer("/musicThumbnailRenderer/thumbnail/thumbnails"))
+        .or_else(|| v.pointer("/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+        .or_else(|| v.pointer("/thumbnail/thumbnails"))
+        .and_then(|t| t.as_array())
+    else {
+        return String::new();
+    };
+    let best = arr.iter().max_by_key(|t| {
+        let w = t.get("width").and_then(|x| x.as_u64()).unwrap_or(0);
+        let h = t.get("height").and_then(|x| x.as_u64()).unwrap_or(0);
+        w.saturating_mul(h)
+    });
+    best.and_then(|t| t.get("url"))
+        .and_then(|u| u.as_str())
+        .map(|u| upscale_cover_url(u, target_size))
+        .unwrap_or_default()
+}
+
+fn extract_ytm_playlist_header(root: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    fn find_header(v: &Value) -> Option<&Value> {
+        match v {
+            Value::Object(map) => {
+                if let Some(editable) = map.get("musicEditablePlaylistDetailHeaderRenderer") {
+                    if let Some(inner) = editable.get("header") {
+                        if let Some(found) = find_header(inner) {
+                            return Some(found);
+                        }
+                    }
+                }
+                if let Some(h) = map
+                    .get("musicResponsiveHeaderRenderer")
+                    .or_else(|| map.get("musicDetailHeaderRenderer"))
+                {
+                    return Some(h);
+                }
+                for child in map.values() {
+                    if let Some(found) = find_header(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => arr.iter().find_map(find_header),
+            _ => None,
+        }
+    }
+
+    let Some(h) = find_header(root) else {
+        return (None, None, None);
+    };
+    let title = h.get("title").map(runs_to_string).filter(|s| !s.is_empty());
+    let author = h
+        .get("straplineTextOne")
+        .map(runs_to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            h.pointer("/facepile/avatarStackViewModel/text/content")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        });
+    let cover = {
+        let c = extract_best_json_thumb(h, 600);
+        if c.is_empty() { None } else { Some(c) }
+    };
+    (title, author, cover)
+}
+
+fn collect_ytm_responsive_tracks(v: &Value, out: &mut Vec<Track>, seen: &mut HashSet<String>) {
+    match v {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(track) = parse_ytm_responsive_track(item) {
+                    // Use videoId + index-friendly uniqueness so playlists with duplicate tracks still keep distinct songs cleanly
+                    let key = format!("{}#{}", track.id, out.len());
+                    if seen.insert(key) {
+                        out.push(track);
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_ytm_responsive_tracks(child, out, seen);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_ytm_responsive_tracks(child, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_ytm_responsive_track(item: &Value) -> Option<Track> {
+    let video_id = item
+        .pointer("/playlistItemData/videoId")
+        .or_else(|| item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId"))
+        .or_else(|| item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId"))
+        .and_then(|x| x.as_str())?
+        .to_string();
+
+    if video_id.is_empty() {
+        return None;
+    }
+
+    let flex = item.get("flexColumns").and_then(|f| f.as_array())?;
+    let title = flex
+        .first()
+        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text"))
+        .map(runs_to_string)
+        .filter(|s| !s.trim().is_empty())?;
+
+    let mut artists: Vec<String> = Vec::new();
+    let mut album: Option<String> = None;
+    let mut album_id: Option<String> = None;
+
+    if let Some(runs) = flex
+        .get(1)
+        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs"))
+        .and_then(|r| r.as_array())
+    {
+        for run in runs {
+            let text = run
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() || text == "•" || text == "·" || text == "," || text == "&" {
+                continue;
+            }
+            let page_type = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(|p| p.as_str())
+                .unwrap_or("");
+            let browse_id = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|b| b.as_str());
+
+            if page_type == "MUSIC_PAGE_TYPE_ALBUM" {
+                album = Some(text.to_string());
+                album_id = browse_id.map(str::to_string);
+            } else if page_type == "MUSIC_PAGE_TYPE_ARTIST"
+                || page_type == "MUSIC_PAGE_TYPE_USER_CHANNEL"
+                || artists.is_empty()
+            {
+                // Skip view counts / durations mixed into subtitle runs
+                if parse_duration_text(text).is_none() && !text.ends_with("views") && !text.ends_with("vistas") && !text.ends_with("reproducciones") {
+                    artists.push(text.to_string());
+                }
+            }
+        }
+    }
+
+    if album.is_none() {
+        if let Some(runs) = flex
+            .get(2)
+            .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs"))
+            .and_then(|r| r.as_array())
+        {
+            if let Some(first) = runs.first() {
+                let t = first.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                if !t.is_empty() {
+                    album = Some(t.to_string());
+                    album_id = first
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                        .and_then(|b| b.as_str())
+                        .map(str::to_string);
+                }
+            }
+        }
+    }
+
+    let duration_secs = item
+        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text")
+        .map(runs_to_string)
+        .and_then(|s| parse_duration_text(&s));
+
+    let cover_hd = {
+        let c = extract_best_json_thumb(item, 800);
+        if c.is_empty() {
+            format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+        } else {
+            c
+        }
+    };
+    let cover_thumb = {
+        let c = extract_best_json_thumb(item, 226);
+        if c.is_empty() {
+            cover_hd.clone()
+        } else {
+            c
+        }
+    };
+
+    let artist = if artists.is_empty() {
+        "Artista desconocido".to_string()
+    } else {
+        artists.join(", ")
+    };
+
+    Some(Track {
+        id: video_id,
+        title,
+        artist,
+        album,
+        album_id,
+        duration_secs,
+        cover_url_hd: cover_hd,
+        cover_url_thumb: cover_thumb,
+    })
+}
+
+fn find_ytm_continuation_token(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(map) => {
+            if let Some(tok) = v
+                .pointer("/nextContinuationData/continuation")
+                .or_else(|| v.pointer("/continuationEndpoint/continuationCommand/token"))
+                .and_then(|t| t.as_str())
+            {
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_ytm_continuation_token(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_ytm_continuation_token),
+        _ => None,
+    }
+}
+
 fn track_from_item(item: TrackItem) -> Track {
     let cover_hd = best_cover_url(&item.cover, 800);
     let cover_thumb = best_cover_url(&item.cover, 200);
@@ -897,5 +1596,68 @@ mod tests {
     fn preserves_non_google_urls() {
         let src = "https://i.ytimg.com/vi/khnokW3Mw24/hqdefault.jpg";
         assert_eq!(upscale_cover_url(src, 800), src);
+    }
+
+    #[test]
+    fn computes_rfc_sha1_and_parses_editable_ytm_playlist() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+        let sample = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicEditablePlaylistDetailHeaderRenderer": {
+                                            "header": {
+                                                "musicResponsiveHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Mi Mix Rock" }] },
+                                                    "straplineTextOne": { "runs": [{ "text": "Romario" }] }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "vid12345678" },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Cloud Connected" }] } } },
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "In Flames" }] } } }
+                                            ],
+                                            "fixedColumns": [
+                                                { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "3:41" }] } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let (title, author, _) = extract_ytm_playlist_header(&sample);
+        assert_eq!(title.as_deref(), Some("Mi Mix Rock"));
+        assert_eq!(author.as_deref(), Some("Romario"));
+
+        let mut tracks = Vec::new();
+        let mut seen = HashSet::new();
+        collect_ytm_responsive_tracks(&sample, &mut tracks, &mut seen);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "vid12345678");
+        assert_eq!(tracks[0].title, "Cloud Connected");
+        assert_eq!(tracks[0].artist, "In Flames");
+        assert_eq!(tracks[0].duration_secs, Some(221));
     }
 }

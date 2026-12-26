@@ -491,6 +491,7 @@ pub enum LibraryAction {
     CancelDownloads,
     OpenOfflineFolder,
     OpenPlaylist(String),
+    RetryPlaylist,
     ClosePlaylist,
     OpenAlbum(String),
     RefreshAccountLibrary,
@@ -518,6 +519,7 @@ pub fn render_library_view(
     library_loading: bool,
     playlist_detail: Option<&PlaylistDetail>,
     playlist_loading: bool,
+    playlist_error: Option<&str>,
     library_filter: &mut String,
     playlist_filter: &mut String,
     offline_tracks: &[Track],
@@ -544,6 +546,22 @@ pub fn render_library_view(
             );
         });
         return LibraryAction::None;
+    }
+
+    if let Some(err) = playlist_error {
+        if playlist_detail.is_none() {
+            let mut err_act = LibraryAction::None;
+            if m3_chip(ui, palette, "Volver a Mi Biblioteca", false, Some(Icon::Back)).clicked() {
+                err_act = LibraryAction::ClosePlaylist;
+            }
+            ui.add_space(18.0);
+            render_error_box(ui, palette, err);
+            ui.add_space(14.0);
+            if m3_pill_button(ui, palette, Some(Icon::Refresh), "Reintentar", true).clicked() {
+                err_act = LibraryAction::RetryPlaylist;
+            }
+            return err_act;
+        }
     }
 
     if let Some(detail) = playlist_detail {
