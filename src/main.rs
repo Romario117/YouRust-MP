@@ -25,7 +25,7 @@ fn main() -> eframe::Result<()> {
     let rt_handle = runtime.handle().clone();
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("YouTube Music — Reproductor Material Design")
+        .with_title("YouRust MP")
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([920.0, 620.0])
         .with_icon(Arc::new(generate_app_icon()));
@@ -36,7 +36,7 @@ fn main() -> eframe::Result<()> {
     };
 
     let res = eframe::run_native(
-        "YouTube Music",
+        "YouRust MP",
         options,
         Box::new(move |cc| Ok(Box::new(YtmApp::new(cc, rt_handle)))),
     );

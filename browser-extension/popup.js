@@ -174,7 +174,7 @@ connectBtn.addEventListener("click", async () => {
       appDetail.textContent = "Sesión guardada correctamente";
       showMessage(
         "ok",
-        "¡Listo! Tu sesión se conectó en YouTube Music Desktop y tu biblioteca ya se está sincronizando."
+        "¡Listo! Tu sesión se conectó en YouRust MP y tu biblioteca ya se está sincronizando."
       );
       detectedPort = null;
       connectBtn.textContent = "Conectado ✓";

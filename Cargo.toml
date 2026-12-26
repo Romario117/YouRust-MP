@@ -1,8 +1,8 @@
 [package]
-name = "ytmusic-material"
+name = "yourust-mp"
 version = "0.1.0"
 edition = "2024"
-description = "Reproductor de escritorio de YouTube Music en Rust con interfaz Material Design 3"
+description = "YouRust MP — Reproductor de música de escritorio en Rust con interfaz Material Design 3"
 
 [dependencies]
 eframe = { version = "0.38.1", features = ["persistence"] }

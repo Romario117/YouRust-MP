@@ -66,7 +66,7 @@ pub fn render_now_playing(
                         paint_cover_art(ui, art_r, None, palette, 24, true);
                         ui.add_space(20.0);
                         ui.label(
-                            RichText::new("Tu música de YouTube Music, sin navegador")
+                            RichText::new("YouRust MP — Tu música de escritorio, sin navegador")
                                 .font(semibold_font(20.0))
                                 .color(palette.on_surface),
                         );

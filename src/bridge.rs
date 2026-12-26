@@ -407,7 +407,7 @@ where
                         "200 OK",
                         origin,
                         Some(
-                            r#"{"ok":true,"message":"Sesión conectada correctamente en YouTube Music Desktop."}"#,
+                            r#"{"ok":true,"message":"Sesión conectada correctamente en YouRust MP."}"#,
                         ),
                     );
                     on_event(BridgeEvent::Connected);

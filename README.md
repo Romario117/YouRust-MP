@@ -1,9 +1,9 @@
-# YouTube Music — Reproductor Material Design (Windows · Rust)
+# YouRust MP
 
-Aplicación nativa de escritorio para **Windows 10/11** escrita **100% en Rust** para escuchar **YouTube Music** sin navegador web y sin depender de binarios externos (`yt-dlp`, `ffmpeg` ni Electron).
+Reproductor de música nativo de escritorio para **Windows 10/11** escrito **100% en Rust** con interfaz **Material Design 3 (Material You)**, compatible con **YouTube Music** sin navegador web y sin dependencias externas (`yt-dlp`, `ffmpeg` ni Electron).
 
-> **¿Solo quieres instalarla y escuchar música?**  
-> 👉 **[Descargar la última versión para Windows (.exe / .zip) desde Releases](../../releases/latest)**  
+> **¿Solo quieres instalarlo y escuchar música?**  
+> 👉 **[Descargar la última versión para Windows (`yourust-mp.exe` / `.zip`) desde Releases](../../releases/latest)**  
 > *(No uses el botón verde «Code → Download ZIP», ese descarga el código fuente).*
 
 ---
@@ -31,8 +31,8 @@ Aplicación nativa de escritorio para **Windows 10/11** escrita **100% en Rust**
 ## Manual de uso rápido
 
 ### 1. Descargar y abrir (para cualquier usuario)
-1. Entra a la pestaña **[Releases](../../releases/latest)** a la derecha del repositorio y descarga `ytmusic-material.exe` (o el `.zip` portable y descomprímelo).
-2. Haz doble clic en `ytmusic-material.exe`.
+1. Entra a la pestaña **[Releases](../../releases/latest)** a la derecha del repositorio y descarga `yourust-mp.exe` (o el `.zip` portable y descomprímelo).
+2. Haz doble clic en `yourust-mp.exe`.
 3. **Aviso de Windows SmartScreen (solo la primera vez):** como es un programa independiente sin firma comercial de pago, Windows puede mostrar la ventana azul *«Windows protegió su PC»*. Pulsa **«Más información» → «Ejecutar de todas formas»**.
 4. ¡Listo! Ya puedes buscar canciones o explorar tendencias sin iniciar sesión.
 
@@ -43,7 +43,7 @@ Para ver tus **Me gusta**, **Playlists**, **Álbumes guardados** e **Historial**
 3. Abre `chrome://extensions` o `edge://extensions` en tu navegador, activa **Modo de desarrollador** (arriba a la derecha), pulsa **«Cargar descomprimida»** y selecciona la carpeta `browser-extension`.
    - *Consejo:* si entras a *Detalles* de la extensión y activas **Permitir en incógnito**, podrás iniciar sesión en una ventana de incógnito y cerrarla después para que Google no rote las cookies.
 4. En la app pulsa **«Conectar con extensión (1 clic)»**.
-5. En tu navegador (con sesión iniciada en `music.youtube.com`), haz clic en el icono **YTM Conector** → **«Conectar sesión en 1 clic»**. La app validará tu cuenta y cargará toda tu biblioteca automáticamente.
+5. En tu navegador (con sesión iniciada en `music.youtube.com`), haz clic en el icono **YouRust MP** → **«Conectar sesión en 1 clic»**. La app validará tu cuenta y cargará toda tu biblioteca automáticamente.
 
 *(También existe un **Método manual** desplegable en Ajustes para pegar el encabezado `Cookie:` o cargar un archivo `cookies.txt`).*
 
@@ -175,7 +175,7 @@ cargo test
 cargo build --release
 
 # Ejecutar
-.\target\release\ytmusic-material.exe
+.\target\release\yourust-mp.exe
 ```
 
 ---

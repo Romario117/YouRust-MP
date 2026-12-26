@@ -5818,7 +5818,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ytmusic-material"
+name = "yourust-mp"
 version = "0.1.0"
 dependencies = [
  "anyhow",

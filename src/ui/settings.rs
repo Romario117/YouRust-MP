@@ -235,7 +235,7 @@ pub fn render_settings_view(
                                 for step in [
                                     "1. Solo la primera vez: pulsa «Abrir carpeta extensión», abre chrome://extensions o edge://extensions, activa Modo de desarrollador y elige «Cargar descomprimida».",
                                     "2. Pulsa «Conectar con extensión» abajo para activar el puente local (solo 127.0.0.1).",
-                                    "3. Haz clic en el icono «YTM Conector» en tu navegador (con sesión en music.youtube.com) y pulsa «Conectar sesión en 1 clic».",
+                                    "3. Haz clic en el icono «YouRust MP» en tu navegador (con sesión en music.youtube.com) y pulsa «Conectar sesión en 1 clic».",
                                 ] {
                                     ui.label(
                                         RichText::new(step)
@@ -812,7 +812,7 @@ pub fn render_settings_view(
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(
-                            "YouTube Music — Reproductor Material Design (Rust nativo para Windows x64). Consulta la versión exacta y las licencias de código abierto utilizadas.",
+                            "YouRust MP — Reproductor de música nativo en Rust para Windows x64 con Material Design 3. Consulta la versión exacta y las licencias de código abierto utilizadas.",
                         )
                         .font(regular_font(13.0))
                         .color(palette.on_surface_variant),
@@ -1022,7 +1022,7 @@ pub fn render_about_licenses_dialog(
 
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new("YouTube Music — Material Design")
+                                RichText::new("YouRust MP")
                                     .font(semibold_font(18.0))
                                     .color(palette.on_surface),
                             );
