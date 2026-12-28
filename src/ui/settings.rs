@@ -1,7 +1,7 @@
 use crate::audio::AudioSnapshot;
 use crate::discord::DiscordStatus;
 use crate::icons::{Icon, paint_icon};
-use crate::models::{AccountLibrary, PlayerViewMode, TimelineStyle, Track};
+use crate::models::{AccountLibrary, EqualizerSettings, PlayerViewMode, TimelineStyle, Track};
 use crate::theme::{MaterialPalette, with_alpha};
 use crate::ui::widgets::{
     TimelineAudio, m3_chip, m3_pill_button, paint_timeline_preview, regular_font, semibold_font,
@@ -26,6 +26,8 @@ pub enum SettingsAction {
     SetTimelineStyle(TimelineStyle),
     SetStartupPlayerMode(PlayerViewMode),
     PreviewPlayerMode(PlayerViewMode),
+    ToggleEqualizer(bool),
+    OpenEqualizer,
     SetKaraokeLyricsBeta(bool),
     OpenAboutDialog,
 }
@@ -48,6 +50,7 @@ pub fn render_settings_view(
     discord_status: &DiscordStatus,
     timeline_style: TimelineStyle,
     startup_player_mode: PlayerViewMode,
+    equalizer: &EqualizerSettings,
     karaoke_lyrics_beta: &mut bool,
     audio: &AudioSnapshot,
     current_track: Option<&Track>,
@@ -885,6 +888,99 @@ pub fn render_settings_view(
                         .clicked()
                         {
                             action = SettingsAction::PreviewPlayerMode(PlayerViewMode::Micro);
+                        }
+                    });
+                });
+
+            ui.add_space(18.0);
+
+            // ============================================================
+            // CARD 3C: 10-BAND GRAPHIC EQUALIZER
+            // ============================================================
+            Frame::new()
+                .fill(palette.surface_container_low)
+                .corner_radius(CornerRadius::same(24))
+                .stroke(Stroke::new(1.0, with_alpha(palette.outline_variant, 140)))
+                .inner_margin(Margin::same(22))
+                .show(ui, |ui| {
+                    let parent_w = (ui.available_width() - 4.0).max(280.0);
+                    ui.set_width(parent_w);
+                    ui.set_max_width(parent_w);
+
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Equalizer, palette.primary);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Ecualizador de audio (10 bandas)")
+                                .font(semibold_font(17.0))
+                                .color(palette.on_surface),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let pill_txt = if equalizer.enabled {
+                                format!("Activo · {}", equalizer.preset.label())
+                            } else {
+                                "Desactivado".to_string()
+                            };
+                            Frame::new()
+                                .fill(if equalizer.enabled {
+                                    palette.primary_container
+                                } else {
+                                    palette.surface_container_high
+                                })
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(pill_txt)
+                                            .font(semibold_font(11.5))
+                                            .color(if equalizer.enabled {
+                                                palette.on_primary_container
+                                            } else {
+                                                palette.on_surface_variant
+                                            }),
+                                    );
+                                });
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Procesamiento DSP en tiempo real con 10 bandas ISO (31 Hz a 16 kHz), presets musicales, preamp y protección anti-clipping. También puedes abrirlo en cualquier momento desde la barra inferior o con Ctrl+E.",
+                        )
+                        .font(regular_font(13.0))
+                        .color(palette.on_surface_variant),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
+                        if m3_pill_button(
+                            ui,
+                            palette,
+                            Some(Icon::Equalizer),
+                            "Abrir ecualizador (Ctrl+E)",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            action = SettingsAction::OpenEqualizer;
+                        }
+                        if m3_chip(
+                            ui,
+                            palette,
+                            if equalizer.enabled {
+                                "Ecualizador: Activado"
+                            } else {
+                                "Ecualizador: Desactivado"
+                            },
+                            equalizer.enabled,
+                            Some(Icon::Check),
+                        )
+                        .clicked()
+                        {
+                            action = SettingsAction::ToggleEqualizer(!equalizer.enabled);
                         }
                     });
                 });

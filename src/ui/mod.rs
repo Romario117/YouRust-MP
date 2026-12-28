@@ -1,4 +1,5 @@
 pub mod compact_players;
+pub mod equalizer;
 pub mod explore;
 pub mod lyrics_panel;
 pub mod now_playing;
@@ -24,6 +25,7 @@ use crate::theme::{DEFAULT_SEED_RGB, MaterialPalette, configure_fonts, extract_s
 use crate::ui::compact_players::{
     CompactPlayerAction, render_micro_widget, render_mini_player,
 };
+use crate::ui::equalizer::render_equalizer_dialog;
 use crate::ui::explore::{
     ExploreAction, LibraryAction, LibraryTab, QueuePageAction, render_explore_view,
     render_library_view, render_queue_page,
@@ -133,6 +135,8 @@ pub struct YtmApp {
     side_panel_tab: SidePanelTab,
     focus_search_requested: bool,
     show_about_dialog: bool,
+    show_eq_dialog: bool,
+    eq_dirty_save: bool,
 
     // Search & discovery
     search_input: String,
@@ -225,7 +229,7 @@ impl YtmApp {
         initial_palette.apply_to_ctx(&cc.egui_ctx);
 
         let (event_tx, event_rx) = mpsc::channel();
-        let audio = AudioEngine::new(persistence.volume);
+        let audio = AudioEngine::new(persistence.volume, persistence.equalizer.clone());
         let discord = DiscordRpc::new(
             persistence.discord_rpc_enabled,
             DEFAULT_DISCORD_CLIENT_ID.to_string(),
@@ -263,6 +267,8 @@ impl YtmApp {
             side_panel_tab: SidePanelTab::Lyrics,
             focus_search_requested: false,
             show_about_dialog: false,
+            show_eq_dialog: false,
+            eq_dirty_save: false,
             search_input: String::new(),
             active_query: String::new(),
             search_filter: SearchFilter::Songs,
@@ -1496,6 +1502,7 @@ impl YtmApp {
             }
             self.dismiss_suggestions();
             self.show_about_dialog = false;
+            self.show_eq_dialog = false;
         }
 
         self.player_mode = target;
@@ -1559,9 +1566,10 @@ impl YtmApp {
     fn handle_shortcuts(&mut self, ctx: &egui::Context, audio: &AudioSnapshot) {
         let typing = ctx.egui_wants_keyboard_input();
 
-        let (ctrl_f, ctrl_m, ctrl_shift_m) = ctx.input(|i| {
+        let (ctrl_f, ctrl_e, ctrl_m, ctrl_shift_m) = ctx.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(Key::F),
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::E),
                 i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::M),
                 i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::M),
             )
@@ -1569,6 +1577,13 @@ impl YtmApp {
 
         if ctrl_f && self.player_mode == PlayerViewMode::Classic {
             self.focus_search_requested = true;
+        }
+        if ctrl_e && self.player_mode == PlayerViewMode::Classic {
+            self.show_eq_dialog = !self.show_eq_dialog;
+            if self.show_eq_dialog {
+                self.dismiss_suggestions();
+            }
+            return;
         }
         if ctrl_m {
             let next = if self.player_mode == PlayerViewMode::Mini {
@@ -1983,7 +1998,11 @@ impl YtmApp {
 
     /// Floating Material Design 3 live search suggestions & instant song/album preview dropdown.
     fn render_search_suggestions_popup(&mut self, ctx: &egui::Context) {
-        if !self.suggestions_open || self.search_input.trim().is_empty() || self.show_about_dialog {
+        if !self.suggestions_open
+            || self.search_input.trim().is_empty()
+            || self.show_about_dialog
+            || self.show_eq_dialog
+        {
             return;
         }
         if self.suggestions_data.is_empty() && !self.suggestions_loading {
@@ -2622,6 +2641,27 @@ impl YtmApp {
                     } else {
                         self.show_side_panel = true;
                         self.side_panel_tab = SidePanelTab::Lyrics;
+                    }
+                }
+
+                if m3_icon_button(
+                    ui,
+                    &palette,
+                    Icon::Equalizer,
+                    32.0,
+                    self.persistence.equalizer.enabled || self.show_eq_dialog,
+                    false,
+                    if self.persistence.equalizer.enabled {
+                        "Ecualizador de 10 bandas: Activo (Ctrl+E)"
+                    } else {
+                        "Ecualizador de 10 bandas (Ctrl+E)"
+                    },
+                )
+                .clicked()
+                {
+                    self.show_eq_dialog = !self.show_eq_dialog;
+                    if self.show_eq_dialog {
+                        self.dismiss_suggestions();
                     }
                 }
 
@@ -3358,6 +3398,7 @@ impl eframe::App for YtmApp {
                             &discord_status,
                             self.persistence.timeline_style,
                             self.persistence.startup_player_mode,
+                            &self.persistence.equalizer,
                             &mut self.persistence.karaoke_lyrics_beta,
                             &audio,
                             cur_track,
@@ -3447,6 +3488,22 @@ impl eframe::App for YtmApp {
                             }
                             SettingsAction::PreviewPlayerMode(mode) => {
                                 self.set_player_mode(mode, &ctx);
+                            }
+                            SettingsAction::ToggleEqualizer(enabled) => {
+                                self.persistence.equalizer.enabled = enabled;
+                                self.audio.set_equalizer(self.persistence.equalizer.clone());
+                                self.persistence.save();
+                                self.show_toast(if enabled {
+                                    format!(
+                                        "Ecualizador activado ({})",
+                                        self.persistence.equalizer.preset.label()
+                                    )
+                                } else {
+                                    "Ecualizador en bypass (desactivado)".to_string()
+                                });
+                            }
+                            SettingsAction::OpenEqualizer => {
+                                self.show_eq_dialog = true;
                             }
                             SettingsAction::SetKaraokeLyricsBeta(enabled) => {
                                 self.persistence.karaoke_lyrics_beta = enabled;
@@ -3545,6 +3602,21 @@ impl eframe::App for YtmApp {
 
         // Floating live search suggestions & instant song/album previews
         self.render_search_suggestions_popup(&ctx);
+
+        // Modal 10-band Graphic Equalizer dialog
+        if render_equalizer_dialog(
+            &ctx,
+            &palette,
+            &mut self.show_eq_dialog,
+            &mut self.persistence.equalizer,
+        ) {
+            self.audio.set_equalizer(self.persistence.equalizer.clone());
+            self.eq_dirty_save = true;
+        }
+        if self.eq_dirty_save && !ctx.input(|i| i.pointer.primary_down()) {
+            self.persistence.save();
+            self.eq_dirty_save = false;
+        }
 
         // Modal About & Open-Source Licenses dialog
         if let Some(url) =

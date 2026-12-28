@@ -299,6 +299,119 @@ impl PlayerViewMode {
 }
 
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1585888722778329200";
+pub const EQ_BAND_COUNT: usize = 10;
+pub const EQ_FREQUENCIES: [f32; EQ_BAND_COUNT] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+pub const EQ_LABELS: [&str; EQ_BAND_COUNT] = [
+    "31", "62", "125", "250", "500", "1K", "2K", "4K", "8K", "16K",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    BassBoost,
+    Rock,
+    Pop,
+    Electronic,
+    Vocal,
+    Acoustic,
+    Classical,
+    Custom,
+}
+
+impl EqPreset {
+    pub const SELECTABLE: [Self; 8] = [
+        Self::Flat,
+        Self::BassBoost,
+        Self::Rock,
+        Self::Pop,
+        Self::Electronic,
+        Self::Vocal,
+        Self::Acoustic,
+        Self::Classical,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Plano",
+            Self::BassBoost => "Graves+",
+            Self::Rock => "Rock",
+            Self::Pop => "Pop",
+            Self::Electronic => "Electrónica",
+            Self::Vocal => "Vocal",
+            Self::Acoustic => "Acústica",
+            Self::Classical => "Clásica",
+            Self::Custom => "Personalizado",
+        }
+    }
+
+    pub fn gains_db(self) -> [f32; EQ_BAND_COUNT] {
+        match self {
+            Self::Flat | Self::Custom => [0.0; EQ_BAND_COUNT],
+            Self::BassBoost => [6.0, 5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5],
+            Self::Rock => [4.5, 3.0, 1.5, -1.0, -2.0, -0.5, 2.0, 3.5, 4.5, 4.0],
+            Self::Pop => [-1.0, 1.5, 3.5, 4.0, 2.5, 0.0, -1.0, -0.5, 1.5, 2.5],
+            Self::Electronic => [5.0, 4.0, 1.5, 0.0, -1.5, 1.0, 0.5, 2.0, 4.0, 5.0],
+            Self::Vocal => [-2.5, -1.5, 0.0, 2.0, 4.0, 4.5, 3.5, 1.5, 0.0, -1.0],
+            Self::Acoustic => [3.0, 2.5, 1.5, 0.5, 1.5, 1.5, 2.5, 3.0, 2.5, 1.5],
+            Self::Classical => [3.5, 2.5, 1.5, 0.5, -1.0, -1.0, 0.0, 2.0, 3.0, 3.5],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqualizerSettings {
+    pub enabled: bool,
+    pub preamp_db: f32,
+    pub auto_preamp: bool,
+    pub bands_db: [f32; EQ_BAND_COUNT],
+    pub preset: EqPreset,
+}
+
+impl Default for EqualizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            auto_preamp: true,
+            bands_db: [0.0; EQ_BAND_COUNT],
+            preset: EqPreset::Flat,
+        }
+    }
+}
+
+impl EqualizerSettings {
+    pub fn apply_preset(&mut self, preset: EqPreset) {
+        self.preset = preset;
+        if preset != EqPreset::Custom {
+            self.bands_db = preset.gains_db();
+        }
+    }
+
+    pub fn reset_flat(&mut self) {
+        self.preamp_db = 0.0;
+        self.bands_db = [0.0; EQ_BAND_COUNT];
+        self.preset = EqPreset::Flat;
+    }
+
+    /// Computes effective preamp attenuation when auto-headroom protection is enabled.
+    pub fn effective_preamp_db(&self) -> f32 {
+        let max_boost = self
+            .bands_db
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let auto_cut = if self.auto_preamp {
+            max_boost * 0.55
+        } else {
+            0.0
+        };
+        (self.preamp_db - auto_cut).clamp(-18.0, 12.0)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -315,6 +428,7 @@ pub struct AppPersistence {
     pub karaoke_lyrics_beta: bool,
     pub startup_player_mode: PlayerViewMode,
     pub compact_always_on_top: bool,
+    pub equalizer: EqualizerSettings,
 }
 
 impl Default for AppPersistence {
@@ -332,6 +446,7 @@ impl Default for AppPersistence {
             karaoke_lyrics_beta: false,
             startup_player_mode: PlayerViewMode::Classic,
             compact_always_on_top: true,
+            equalizer: EqualizerSettings::default(),
         }
     }
 }
@@ -420,17 +535,26 @@ mod tests {
         assert!(!parsed.karaoke_lyrics_beta);
         assert_eq!(parsed.startup_player_mode, PlayerViewMode::Classic);
         assert!(parsed.compact_always_on_top);
+        assert!(!parsed.equalizer.enabled);
+        assert_eq!(parsed.equalizer.preset, EqPreset::Flat);
 
         let mut cfg = AppPersistence::default();
         cfg.timeline_style = TimelineStyle::LiquidGlass;
         cfg.karaoke_lyrics_beta = true;
         cfg.startup_player_mode = PlayerViewMode::Micro;
         cfg.compact_always_on_top = false;
+        cfg.equalizer.enabled = true;
+        cfg.equalizer.apply_preset(EqPreset::Rock);
+        cfg.equalizer.preamp_db = 1.5;
         let serialized = serde_json::to_string(&cfg).unwrap();
         let roundtrip: AppPersistence = serde_json::from_str(&serialized).unwrap();
         assert_eq!(roundtrip.timeline_style, TimelineStyle::LiquidGlass);
         assert!(roundtrip.karaoke_lyrics_beta);
         assert_eq!(roundtrip.startup_player_mode, PlayerViewMode::Micro);
         assert!(!roundtrip.compact_always_on_top);
+        assert!(roundtrip.equalizer.enabled);
+        assert_eq!(roundtrip.equalizer.preset, EqPreset::Rock);
+        assert_eq!(roundtrip.equalizer.bands_db, EqPreset::Rock.gains_db());
+        assert!((roundtrip.equalizer.preamp_db - 1.5).abs() < 1e-4);
     }
 }

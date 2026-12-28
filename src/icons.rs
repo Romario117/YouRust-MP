@@ -42,6 +42,7 @@ pub enum Icon {
     MicroWidget,
     ExpandFull,
     Pin,
+    Equalizer,
 }
 
 impl Icon {
@@ -86,7 +87,7 @@ impl Icon {
             Icon::Folder => Some(('\u{e2c8}', false)),       // folder_open
             Icon::Download => Some(('\u{f090}', false)),     // download
             Icon::OfflinePin => Some(('\u{e90a}', true)),    // offline_pin (filled)
-            Icon::MiniPlayer | Icon::MicroWidget | Icon::ExpandFull | Icon::Pin => None,
+            Icon::MiniPlayer | Icon::MicroWidget | Icon::ExpandFull | Icon::Pin | Icon::Equalizer => None,
         }
     }
 }
@@ -212,6 +213,22 @@ fn paint_vector_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) 
             );
             // Needle
             painter.line_segment([pos2(c.x, mid_y), pos2(c.x, bot_y)], stroke);
+        }
+        Icon::Equalizer => {
+            // Material Rounded 3-band graphic equalizer sliders
+            let top_y = c.y - s * 0.36;
+            let bot_y = c.y + s * 0.36;
+            let r = (s * 0.11).clamp(1.8, 3.0);
+            let cols = [
+                (c.x - s * 0.28, c.y - s * 0.10),
+                (c.x, c.y + s * 0.14),
+                (c.x + s * 0.28, c.y - s * 0.18),
+            ];
+            for (x, knob_y) in cols {
+                painter.line_segment([pos2(x, top_y), pos2(x, knob_y - r)], stroke);
+                painter.line_segment([pos2(x, knob_y + r), pos2(x, bot_y)], stroke);
+                painter.circle_filled(pos2(x, knob_y), r, color);
+            }
         }
         _ => {}
     }

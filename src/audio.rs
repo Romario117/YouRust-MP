@@ -1,4 +1,4 @@
-use crate::models::AudioStreamInfo;
+use crate::models::{AudioStreamInfo, EQ_BAND_COUNT, EQ_FREQUENCIES, EqualizerSettings};
 use anyhow::{Result, anyhow};
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, Player, Sample, SampleRate, Source};
 use std::collections::HashMap;
@@ -124,11 +124,266 @@ impl AudioVisualizer {
     }
 }
 
-/// Zero-allocation PCM tap wrapping the decoded `rodio::Source` to compute live RMS, bass,
-/// treble, and rolling waveform energy while preserving full sample-accurate seeking.
+const MAX_EQ_CHANNELS: usize = 8;
+
+/// Thread-safe shared 10-band equalizer configuration using a lock-free version counter so
+/// the real-time audio thread never locks a mutex unless the user changed a band/preset.
+struct SharedEq {
+    version: AtomicU64,
+    settings: Mutex<EqualizerSettings>,
+}
+
+impl SharedEq {
+    fn new(initial: EqualizerSettings) -> Self {
+        Self {
+            version: AtomicU64::new(1),
+            settings: Mutex::new(initial),
+        }
+    }
+
+    fn update(&self, settings: EqualizerSettings) {
+        if let Ok(mut guard) = self.settings.lock() {
+            *guard = settings;
+        }
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn snapshot(&self) -> EqualizerSettings {
+        self.settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    active: bool,
+}
+
+impl Default for BiquadCoeffs {
+    fn default() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            active: false,
+        }
+    }
+}
+
+impl BiquadCoeffs {
+    fn peaking(freq_hz: f32, sample_rate: u32, gain_db: f32, q: f64) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate == 0 {
+            return Self::default();
+        }
+        let fs = sample_rate as f64;
+        let f0 = (freq_hz as f64).clamp(20.0, fs * 0.45);
+        let a = 10.0f64.powf((gain_db.clamp(-12.0, 12.0) as f64) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        let inv = 1.0 / a0;
+
+        Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
+            active: true,
+        }
+    }
+
+    fn low_shelf(freq_hz: f32, sample_rate: u32, gain_db: f32, slope: f64) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate == 0 {
+            return Self::default();
+        }
+        let fs = sample_rate as f64;
+        let f0 = (freq_hz as f64).clamp(20.0, fs * 0.45);
+        let a = 10.0f64.powf((gain_db.clamp(-12.0, 12.0) as f64) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = (sin_w0 * 0.5) * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        let inv = 1.0 / a0;
+
+        Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
+            active: true,
+        }
+    }
+
+    fn high_shelf(freq_hz: f32, sample_rate: u32, gain_db: f32, slope: f64) -> Self {
+        if gain_db.abs() < 0.05 || sample_rate == 0 {
+            return Self::default();
+        }
+        let fs = sample_rate as f64;
+        let f0 = (freq_hz as f64).clamp(20.0, fs * 0.45);
+        let a = 10.0f64.powf((gain_db.clamp(-12.0, 12.0) as f64) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = (sin_w0 * 0.5) * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).max(0.0).sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        let inv = 1.0 / a0;
+
+        Self {
+            b0: b0 * inv,
+            b1: b1 * inv,
+            b2: b2 * inv,
+            a1: a1 * inv,
+            a2: a2 * inv,
+            active: true,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct BiquadState {
+    z1: f64,
+    z2: f64,
+}
+
+/// Real-time 10-band graphic equalizer DSP (Direct Form II Transposed in f64)
+/// with independent per-channel state and transparent soft-knee anti-clipping.
+struct EqProcessor {
+    enabled: bool,
+    preamp_lin: f64,
+    sample_rate: u32,
+    channels: usize,
+    coeffs: [BiquadCoeffs; EQ_BAND_COUNT],
+    states: [[BiquadState; MAX_EQ_CHANNELS]; EQ_BAND_COUNT],
+    ch_cursor: usize,
+}
+
+impl EqProcessor {
+    fn new(sample_rate: u32, channels: usize, settings: &EqualizerSettings) -> Self {
+        let mut proc = Self {
+            enabled: false,
+            preamp_lin: 1.0,
+            sample_rate: sample_rate.max(8000),
+            channels: channels.clamp(1, MAX_EQ_CHANNELS),
+            coeffs: [BiquadCoeffs::default(); EQ_BAND_COUNT],
+            states: [[BiquadState::default(); MAX_EQ_CHANNELS]; EQ_BAND_COUNT],
+            ch_cursor: 0,
+        };
+        proc.apply_settings(settings);
+        proc
+    }
+
+    fn apply_settings(&mut self, settings: &EqualizerSettings) {
+        let was_enabled = self.enabled;
+        self.enabled = settings.enabled;
+        self.preamp_lin = 10.0f64.powf(settings.effective_preamp_db() as f64 / 20.0);
+
+        for (i, &freq) in EQ_FREQUENCIES.iter().enumerate() {
+            let gain = settings.bands_db[i];
+            self.coeffs[i] = match i {
+                0 => BiquadCoeffs::low_shelf(freq, self.sample_rate, gain, 0.85),
+                idx if idx == EQ_BAND_COUNT - 1 => {
+                    BiquadCoeffs::high_shelf(freq, self.sample_rate, gain, 0.85)
+                }
+                _ => BiquadCoeffs::peaking(freq, self.sample_rate, gain, 1.41421356),
+            };
+        }
+
+        if !was_enabled && self.enabled {
+            self.reset_state();
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.states = [[BiquadState::default(); MAX_EQ_CHANNELS]; EQ_BAND_COUNT];
+        self.ch_cursor = 0;
+    }
+
+    #[inline]
+    fn process_sample(&mut self, sample: Sample) -> Sample {
+        if !self.enabled {
+            return sample;
+        }
+        let ch = self.ch_cursor;
+        self.ch_cursor = (ch + 1) % self.channels;
+
+        let mut x = (sample as f64) * self.preamp_lin;
+        for band in 0..EQ_BAND_COUNT {
+            let c = &self.coeffs[band];
+            if !c.active {
+                continue;
+            }
+            let st = &mut self.states[band][ch];
+            let y = c.b0 * x + st.z1;
+            st.z1 = c.b1 * x - c.a1 * y + st.z2;
+            st.z2 = c.b2 * x - c.a2 * y;
+            x = y;
+        }
+
+        soft_limit(x)
+    }
+}
+
+#[inline]
+fn soft_limit(x: f64) -> f32 {
+    const THRESH: f64 = 0.92;
+    const HEADROOM: f64 = 0.08;
+    let abs = x.abs();
+    if abs <= THRESH {
+        x as f32
+    } else {
+        let excess = (abs - THRESH) / HEADROOM;
+        let shaped = THRESH + HEADROOM * excess.tanh();
+        (shaped * x.signum()) as f32
+    }
+}
+
+/// Zero-allocation PCM tap wrapping the decoded `rodio::Source` to apply real-time 10-band
+/// Biquad EQ and compute live RMS, bass, treble, and rolling waveform energy while preserving
+/// full sample-accurate seeking.
 struct AnalyzerSource<S> {
     inner: S,
     viz: Arc<AudioVisualizer>,
+    shared_eq: Arc<SharedEq>,
+    eq_version: u64,
+    eq: EqProcessor,
     lp_state: f32,
     sum_sq: f32,
     bass_sq: f32,
@@ -136,11 +391,19 @@ struct AnalyzerSource<S> {
     count: u32,
 }
 
-impl<S> AnalyzerSource<S> {
-    fn new(inner: S, viz: Arc<AudioVisualizer>) -> Self {
+impl<S: Source> AnalyzerSource<S> {
+    fn new(inner: S, viz: Arc<AudioVisualizer>, shared_eq: Arc<SharedEq>) -> Self {
+        let sr = inner.sample_rate().get();
+        let ch = inner.channels().get() as usize;
+        let eq_version = shared_eq.version();
+        let settings = shared_eq.snapshot();
+        let eq = EqProcessor::new(sr, ch, &settings);
         Self {
             inner,
             viz,
+            shared_eq,
+            eq_version,
+            eq,
             lp_state: 0.0,
             sum_sq: 0.0,
             bass_sq: 0.0,
@@ -155,7 +418,17 @@ impl<S: Iterator<Item = Sample>> Iterator for AnalyzerSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let s = self.inner.next()?;
+        let raw = self.inner.next()?;
+
+        let ver = self.shared_eq.version();
+        if ver != self.eq_version {
+            self.eq_version = ver;
+            let settings = self.shared_eq.snapshot();
+            self.eq.apply_settings(&settings);
+        }
+
+        let s = self.eq.process_sample(raw);
+
         // 1-pole low-pass split (~300 Hz at 44.1 kHz stereo) for bass vs highs
         self.lp_state += 0.045 * (s - self.lp_state);
         let low = self.lp_state;
@@ -204,6 +477,8 @@ impl<S: Source> Source for AnalyzerSource<S> {
 
     #[inline]
     fn try_seek(&mut self, pos: Duration) -> std::result::Result<(), rodio::source::SeekError> {
+        self.eq.reset_state();
+        self.lp_state = 0.0;
         self.sum_sq = 0.0;
         self.bass_sq = 0.0;
         self.treble_sq = 0.0;
@@ -552,6 +827,7 @@ pub struct AudioEngine {
     cmd_tx: mpsc::Sender<AudioCommand>,
     state: Arc<Mutex<AudioSnapshot>>,
     visualizer: Arc<AudioVisualizer>,
+    shared_eq: Arc<SharedEq>,
     generation: Arc<AtomicU64>,
     finished_flag: Arc<AtomicBool>,
     http_client: reqwest::Client,
@@ -717,19 +993,21 @@ impl AudioEngine {
         }
     }
 
-    pub fn new(initial_volume: f32) -> Self {
+    pub fn new(initial_volume: f32, initial_eq: EqualizerSettings) -> Self {
         let initial_vol = initial_volume.clamp(0.0, 1.0);
         let state = Arc::new(Mutex::new(AudioSnapshot {
             volume: initial_vol,
             ..Default::default()
         }));
         let visualizer = Arc::new(AudioVisualizer::default());
+        let shared_eq = Arc::new(SharedEq::new(initial_eq));
         let generation = Arc::new(AtomicU64::new(0));
         let finished_flag = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
 
         let state_thread = Arc::clone(&state);
         let viz_thread = Arc::clone(&visualizer);
+        let eq_thread = Arc::clone(&shared_eq);
         let gen_thread = Arc::clone(&generation);
         let finished_thread = Arc::clone(&finished_flag);
 
@@ -740,6 +1018,7 @@ impl AudioEngine {
                     cmd_rx,
                     state_thread,
                     viz_thread,
+                    eq_thread,
                     gen_thread,
                     finished_thread,
                     initial_vol,
@@ -747,7 +1026,8 @@ impl AudioEngine {
             });
 
         let http_client = reqwest::Client::builder()
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -755,10 +1035,15 @@ impl AudioEngine {
             cmd_tx,
             state,
             visualizer,
+            shared_eq,
             generation,
             finished_flag,
             http_client,
         }
+    }
+
+    pub fn set_equalizer(&self, settings: EqualizerSettings) {
+        self.shared_eq.update(settings);
     }
 
     pub fn snapshot(&self) -> AudioSnapshot {
@@ -917,6 +1202,7 @@ fn audio_thread_loop(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     state: Arc<Mutex<AudioSnapshot>>,
     visualizer: Arc<AudioVisualizer>,
+    shared_eq: Arc<SharedEq>,
     generation: Arc<AtomicU64>,
     finished_flag: Arc<AtomicBool>,
     initial_vol: f32,
@@ -959,7 +1245,11 @@ fn audio_thread_loop(
                     let eff_vol = if is_muted { 0.0 } else { current_volume };
                     new_player.set_volume(eff_vol);
                     visualizer.clear();
-                    new_player.append(AnalyzerSource::new(source, Arc::clone(&visualizer)));
+                    new_player.append(AnalyzerSource::new(
+                        source,
+                        Arc::clone(&visualizer),
+                        Arc::clone(&shared_eq),
+                    ));
                     new_player.play();
 
                     player = Some(new_player);
@@ -1066,6 +1356,73 @@ fn audio_thread_loop(
                     };
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure_sine_rms(proc: &mut EqProcessor, freq_hz: f32, sr: u32) -> f32 {
+        let total = sr as usize; // 1 second mono
+        let mut sum_sq = 0.0f64;
+        let skip = total / 4; // settle filter transient
+        for i in 0..total {
+            let x = (2.0 * std::f32::consts::PI * freq_hz * (i as f32) / (sr as f32)).sin() * 0.25;
+            let y = proc.process_sample(x) as f64;
+            if i >= skip {
+                sum_sq += y * y;
+            }
+        }
+        (sum_sq / (total - skip) as f64).sqrt() as f32
+    }
+
+    #[test]
+    fn eq_flat_preserves_unity_gain_and_band_boost_is_selective() {
+        let sr = 48_000;
+        let mut flat = EqualizerSettings::default();
+        flat.enabled = true;
+        let mut proc = EqProcessor::new(sr, 1, &flat);
+        for i in 0..200 {
+            let x = ((i as f32) * 0.1).sin() * 0.5;
+            let y = proc.process_sample(x);
+            assert!((y - x).abs() < 1e-5, "flat EQ altered sample: {x} -> {y}");
+        }
+
+        // Boost 1 kHz (band 5) by +10 dB without auto_preamp to verify frequency selectivity
+        let mut boosted = EqualizerSettings::default();
+        boosted.enabled = true;
+        boosted.auto_preamp = false;
+        boosted.bands_db[5] = 10.0;
+        let mut proc_1k = EqProcessor::new(sr, 1, &boosted);
+        let rms_1k = measure_sine_rms(&mut proc_1k, 1000.0, sr);
+        proc_1k.reset_state();
+        let rms_125 = measure_sine_rms(&mut proc_1k, 125.0, sr);
+
+        let base_rms = 0.25 / std::f32::consts::SQRT_2;
+        assert!(
+            rms_1k > base_rms * 2.5,
+            "1 kHz should be strongly boosted: {rms_1k} vs {base_rms}"
+        );
+        assert!(
+            (rms_125 - base_rms).abs() < base_rms * 0.15,
+            "125 Hz should remain near unity: {rms_125} vs {base_rms}"
+        );
+    }
+
+    #[test]
+    fn eq_soft_limiter_prevents_digital_clipping() {
+        let mut extreme = EqualizerSettings::default();
+        extreme.enabled = true;
+        extreme.auto_preamp = false;
+        extreme.preamp_db = 12.0;
+        extreme.bands_db = [12.0; EQ_BAND_COUNT];
+        let mut proc = EqProcessor::new(48_000, 2, &extreme);
+        for i in 0..4000 {
+            let x = ((i as f32) * 0.05).sin() * 0.95;
+            let y = proc.process_sample(x);
+            assert!(y.is_finite() && y.abs() <= 1.0, "output clipped: {y}");
         }
     }
 }
