@@ -131,6 +131,7 @@ pub struct YtmApp {
     micro_show_queue: bool,
     saved_classic_size: Option<Vec2>,
     saved_classic_maximized: bool,
+    pending_classic_maximize: bool,
     show_side_panel: bool,
     side_panel_tab: SidePanelTab,
     focus_search_requested: bool,
@@ -263,6 +264,7 @@ impl YtmApp {
             micro_show_queue: false,
             saved_classic_size: None,
             saved_classic_maximized: false,
+            pending_classic_maximize: false,
             show_side_panel: true,
             side_panel_tab: SidePanelTab::Lyrics,
             focus_search_requested: false,
@@ -1508,29 +1510,37 @@ impl YtmApp {
         self.player_mode = target;
         match target {
             PlayerViewMode::Classic => {
+                let min_sz = Vec2::from(PlayerViewMode::Classic.min_size());
+                let default_sz = Vec2::from(PlayerViewMode::Classic.default_size());
+                let restore = self
+                    .saved_classic_size
+                    .filter(|s| s.x >= min_sz.x && s.y >= min_sz.y)
+                    .unwrap_or(default_sz);
+
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::Normal,
                 ));
                 ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::INFINITY));
-                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
-                    PlayerViewMode::Classic.min_size(),
-                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::EnableButtons {
                     close: true,
                     minimized: true,
                     maximize: true,
                 });
+                // Always restore the underlying normal window size FIRST so Windows updates
+                // WINDOWPLACEMENT.rcNormalPosition (preventing later Restore-from-Maximize
+                // from snapping back to the tiny 376x176 Micro Widget dimensions).
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
                 if self.saved_classic_maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    self.pending_classic_maximize = true;
+                    ctx.request_repaint();
                 } else {
-                    let restore = self
-                        .saved_classic_size
-                        .unwrap_or_else(|| Vec2::from(PlayerViewMode::Classic.default_size()));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+                    self.pending_classic_maximize = false;
                 }
             }
             PlayerViewMode::Mini | PlayerViewMode::Micro => {
+                self.pending_classic_maximize = false;
                 let target_sz = self.current_compact_size();
                 let growing = target_sz.x > prev_size.x || target_sz.y > prev_size.y;
                 self.apply_compact_window_bounds(target_sz, growing, ctx);
@@ -2910,6 +2920,44 @@ impl eframe::App for YtmApp {
                 self.request_image(&url, false, &ctx);
             }
             return;
+        }
+
+        // 4C. CLASSIC MODE WINDOW SIZE GUARD (prevents Windows Restore-from-Maximized/Fullscreen
+        // from ever collapsing the full desktop UI into stale compact/widget dimensions)
+        if self.pending_classic_maximize {
+            self.pending_classic_maximize = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        } else if !minimized {
+            let (is_max, is_fs, cur_sz) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.maximized.unwrap_or(false),
+                    vp.fullscreen.unwrap_or(false),
+                    vp.inner_rect.map(|r| r.size()),
+                )
+            });
+            if !is_max && !is_fs {
+                if let Some(sz) = cur_sz {
+                    let min_sz = Vec2::from(PlayerViewMode::Classic.min_size());
+                    if sz.x < min_sz.x - 12.0 || sz.y < min_sz.y - 12.0 {
+                        let restore = self
+                            .saved_classic_size
+                            .filter(|s| s.x >= min_sz.x && s.y >= min_sz.y)
+                            .unwrap_or_else(|| Vec2::from(PlayerViewMode::Classic.default_size()));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(Vec2::INFINITY));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_sz));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::EnableButtons {
+                            close: true,
+                            minimized: true,
+                            maximize: true,
+                        });
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
+                    } else {
+                        self.saved_classic_size = Some(sz);
+                    }
+                }
+            }
         }
 
         // 5. BOTTOM MATERIAL 3 FLOATING PLAYER DOCK (clear bottom separation from Windows taskbar)
