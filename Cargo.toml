@@ -1,6 +1,6 @@
 [package]
 name = "yourust-mp"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "YouRust MP — Reproductor de música de escritorio en Rust con interfaz Material Design 3"
 
