@@ -21,6 +21,7 @@ use crate::models::{
 use crate::offline::{
     OfflineEntry, OfflineStatus, OfflineStore, download_track_offline, format_bytes,
 };
+use crate::taskbar::{TaskbarAction, TaskbarControls, TaskbarPlaybackState};
 use crate::theme::{DEFAULT_SEED_RGB, MaterialPalette, configure_fonts, extract_seed_color, with_alpha};
 use crate::ui::compact_players::{
     CompactPlayerAction, render_micro_widget, render_mini_player,
@@ -112,6 +113,7 @@ pub struct YtmApp {
     ytm: YtmService,
     audio: AudioEngine,
     discord: DiscordRpc,
+    taskbar: Option<TaskbarControls>,
     persistence: AppPersistence,
 
     event_tx: mpsc::Sender<AppEvent>,
@@ -235,6 +237,7 @@ impl YtmApp {
             persistence.discord_rpc_enabled,
             DEFAULT_DISCORD_CLIENT_ID.to_string(),
         );
+        let taskbar = TaskbarControls::new(cc);
         let discord_enabled_ui = persistence.discord_rpc_enabled;
         let start_mode = persistence.startup_player_mode;
         let ytm = YtmService::new();
@@ -250,6 +253,7 @@ impl YtmApp {
             ytm,
             audio,
             discord,
+            taskbar,
             persistence,
             event_tx,
             event_rx,
@@ -1105,6 +1109,72 @@ impl YtmApp {
             self.queue_index = Some(idx);
             let track = self.queue[idx].clone();
             self.start_track_playback(track, ctx);
+        }
+    }
+
+    fn current_taskbar_state(&self, audio: &AudioSnapshot) -> TaskbarPlaybackState {
+        let has_track = self.current_track.is_some() || audio.has_track;
+        let is_favorite = self
+            .current_track
+            .as_ref()
+            .is_some_and(|t| self.persistence.is_favorite(&t.id));
+        TaskbarPlaybackState {
+            has_track,
+            is_playing: audio.is_playing,
+            is_favorite,
+            can_skip: !self.queue.is_empty(),
+        }
+    }
+
+    fn handle_taskbar_controls(&mut self, audio: &AudioSnapshot, ctx: &egui::Context) {
+        let state = self.current_taskbar_state(audio);
+        let actions = match self.taskbar.as_mut() {
+            Some(tb) => tb.drain_actions(state),
+            None => return,
+        };
+
+        let mut triggered = false;
+        for action in actions {
+            triggered = true;
+            match action {
+                TaskbarAction::ToggleFavorite => {
+                    if let Some(track) = self.current_track.clone() {
+                        let added = self.persistence.toggle_favorite(&track);
+                        self.show_toast(if added {
+                            "Guardada en favoritos"
+                        } else {
+                            "Quitada de favoritos"
+                        });
+                    }
+                }
+                TaskbarAction::Previous => self.play_prev(audio, ctx),
+                TaskbarAction::TogglePlay => {
+                    if audio.has_track {
+                        self.audio.toggle_play();
+                    }
+                }
+                TaskbarAction::Next => self.play_next(false, ctx),
+            }
+        }
+
+        self.sync_taskbar_controls(audio);
+        if triggered {
+            // Wake the UI loop shortly so async audio play/pause state updates
+            // immediately reflect on the taskbar buttons even when minimized.
+            ctx.request_repaint_after(Duration::from_millis(60));
+        } else if self
+            .taskbar
+            .as_ref()
+            .is_some_and(TaskbarControls::needs_fallback_wakeup)
+        {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+    }
+
+    fn sync_taskbar_controls(&mut self, audio: &AudioSnapshot) {
+        let state = self.current_taskbar_state(audio);
+        if let Some(tb) = self.taskbar.as_mut() {
+            tb.sync(state);
         }
     }
 
@@ -2745,6 +2815,7 @@ impl eframe::App for YtmApp {
             self.play_next(true, &ctx);
         }
         self.sync_discord_presence(&audio, false);
+        self.handle_taskbar_controls(&audio, &ctx);
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         let animated_timeline = self.persistence.timeline_style != TimelineStyle::Classic;
         let karaoke_visible = self.persistence.karaoke_lyrics_beta
@@ -2919,6 +2990,7 @@ impl eframe::App for YtmApp {
             for url in compact_lazy_covers {
                 self.request_image(&url, false, &ctx);
             }
+            self.sync_taskbar_controls(&audio);
             return;
         }
 
@@ -3677,9 +3749,12 @@ impl eframe::App for YtmApp {
         for url in lazy_covers {
             self.request_image(&url, false, &ctx);
         }
+
+        self.sync_taskbar_controls(&audio);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.taskbar = None;
         self.download_cancel.store(true, Ordering::SeqCst);
         self.bridge.stop();
         self.audio.stop();

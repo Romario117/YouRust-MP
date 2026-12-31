@@ -4569,6 +4569,7 @@ dependencies = [
  "egui",
  "image",
  "rand",
+ "raw-window-handle",
  "reqwest",
  "rodio",
  "rustypipe",
@@ -4576,6 +4577,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "urlencoding",
+ "windows 0.62.2",
 ]
 
 [[package]]

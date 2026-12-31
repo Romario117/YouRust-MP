@@ -7,6 +7,7 @@ mod icons;
 mod lyrics;
 mod models;
 mod offline;
+mod taskbar;
 mod theme;
 mod ui;
 mod ytm;
