@@ -60,7 +60,7 @@ mod imp {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
-        HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+        HINSTANCE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -70,6 +70,7 @@ mod imp {
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize,
     };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::UI::Shell::{
         DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, THB_FLAGS,
@@ -78,10 +79,11 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON,
-        ICONINFO, MSGFLT_ALLOW, RegisterWindowMessageW, SM_CXSMICON, WM_COMMAND, WM_NCDESTROY,
-        WM_SETTINGCHANGE,
+        ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MSGFLT_ALLOW,
+        RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW,
+        WM_COMMAND, WM_NCDESTROY, WM_SETICON, WM_SETTINGCHANGE,
     };
-    use windows::core::{BOOL, w};
+    use windows::core::{BOOL, PCWSTR, w};
 
     const SUBCLASS_ID: usize = 0x5952_5442; // "YRTB"
 
@@ -163,6 +165,8 @@ mod imp {
         hwnd: HWND,
         taskbar: Option<ITaskbarList3>,
         icons: Option<IconSet>,
+        window_icon_big: Option<OwnedIcon>,
+        window_icon_small: Option<OwnedIcon>,
         buttons_added: bool,
         fallback_attempted: bool,
         created_at: Instant,
@@ -222,11 +226,15 @@ mod imp {
             }
 
             let icons = IconSet::build(is_windows_light_taskbar());
+            let (window_icon_big, window_icon_small) = load_embedded_app_icons();
+            apply_window_icons(hwnd, window_icon_big.as_ref(), window_icon_small.as_ref());
 
             Some(Self {
                 hwnd,
                 taskbar: None,
                 icons,
+                window_icon_big,
+                window_icon_small,
                 buttons_added: false,
                 fallback_attempted: false,
                 created_at: Instant::now(),
@@ -273,7 +281,13 @@ mod imp {
             }
 
             if need_recreate_buttons {
-                // Re-acquire ITaskbarList3 in case explorer.exe restarted.
+                // Re-apply window icons and re-acquire ITaskbarList3 in case Explorer restarted
+                // or the taskbar button was pinned/unpinned while running.
+                apply_window_icons(
+                    self.hwnd,
+                    self.window_icon_big.as_ref(),
+                    self.window_icon_small.as_ref(),
+                );
                 self.taskbar = create_taskbar_list3();
                 self.buttons_added = false;
                 self.last_state = None;
@@ -428,6 +442,8 @@ mod imp {
             // Drop COM interface before potentially uninitializing COM.
             self.taskbar = None;
             self.icons = None;
+            self.window_icon_big = None;
+            self.window_icon_small = None;
 
             unsafe {
                 let removed =
@@ -510,6 +526,52 @@ mod imp {
                 CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
             taskbar.HrInit().ok()?;
             Some(taskbar)
+        }
+    }
+
+    /// Loads the multi-resolution app icon embedded in the PE binary (`RT_GROUP_ICON` ID 1)
+    /// at exact system big/small metrics so titlebar, Alt+Tab, and taskbar stay crisp.
+    fn load_embedded_app_icons() -> (Option<OwnedIcon>, Option<OwnedIcon>) {
+        let Ok(module) = (unsafe { GetModuleHandleW(PCWSTR::null()) }) else {
+            return (None, None);
+        };
+        let hinst = HINSTANCE(module.0);
+        let res_id = PCWSTR(1 as *const u16);
+
+        let load_sized = |cx_metric, cy_metric| -> Option<OwnedIcon> {
+            let cx = unsafe { GetSystemMetrics(cx_metric) }.max(16);
+            let cy = unsafe { GetSystemMetrics(cy_metric) }.max(16);
+            let handle = unsafe {
+                LoadImageW(Some(hinst), res_id, IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR).ok()?
+            };
+            let hicon = HICON(handle.0);
+            (!hicon.is_invalid()).then_some(OwnedIcon(hicon))
+        };
+
+        (
+            load_sized(SM_CXICON, SM_CYICON),
+            load_sized(SM_CXSMICON, SM_CYSMICON),
+        )
+    }
+
+    fn apply_window_icons(hwnd: HWND, big: Option<&OwnedIcon>, small: Option<&OwnedIcon>) {
+        unsafe {
+            if let Some(icon) = big {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(icon.raw().0 as isize)),
+                );
+            }
+            if let Some(icon) = small {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(icon.raw().0 as isize)),
+                );
+            }
         }
     }
 
